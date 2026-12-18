@@ -29,7 +29,7 @@ void main() {
     if (directory.existsSync()) await directory.delete(recursive: true);
   });
 
-  test('todo execution and deadline reminders coexist', () {
+  test('todo execution, opening and deadline reminders coexist', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final notifier = container.read(reminderRuleProvider.notifier);
@@ -56,10 +56,22 @@ void main() {
         note: '事项提醒',
       ),
     );
+    notifier.upsertRuleForTarget(
+      ReminderRule(
+        id: 'opening-rule',
+        title: '交报告',
+        targetType: 'todo',
+        targetId: 'report',
+        anchorTime: DateTime(2026, 9, 7, 9),
+        advanceMinutes: const [0],
+        note: '开放提醒',
+      ),
+    );
 
-    expect(container.read(reminderRuleProvider), hasLength(2));
+    expect(container.read(reminderRuleProvider), hasLength(3));
     expect(notifier.ruleForTodoDeadline('report')?.id, 'deadline-rule');
     expect(notifier.ruleForTodoExecution('report')?.id, 'execution-rule');
+    expect(notifier.ruleForTodoOpening('report')?.id, 'opening-rule');
 
     // Updating one role must not overwrite the other role.
     notifier.upsertRuleForTarget(
@@ -72,7 +84,7 @@ void main() {
         note: '事项提醒',
       ),
     );
-    expect(container.read(reminderRuleProvider), hasLength(2));
+    expect(container.read(reminderRuleProvider), hasLength(3));
     expect(
       notifier.ruleForTodoExecution('report')?.anchorTime,
       DateTime(2026, 9, 8, 20),
@@ -93,10 +105,7 @@ void main() {
       timestamp: DateTime(2026, 9, 4, 8),
       category: 'todo',
     );
-    final todo = todoNotifier.addTodo(
-      '复习',
-      sourceEntryId: entry.id,
-    );
+    final todo = todoNotifier.addTodo('复习', sourceEntryId: entry.id);
     final confirmation = AiReminderConfirmation(
       entry: entry,
       intent: const AiParsedIntent(
@@ -110,10 +119,7 @@ void main() {
         .confirmAiReminder(confirmation);
 
     expect(confirmed, isFalse);
-    expect(
-      container.read(reminderRuleProvider),
-      isEmpty,
-    );
+    expect(container.read(reminderRuleProvider), isEmpty);
 
     todoNotifier.rescheduleTodo(todo.id, DateTime(2026, 9, 4, 19));
     expect(
@@ -123,9 +129,100 @@ void main() {
       isTrue,
     );
     expect(
-      container.read(reminderRuleProvider.notifier).ruleForTodoExecution(todo.id),
+      container
+          .read(reminderRuleProvider.notifier)
+          .ruleForTodoExecution(todo.id),
       isNotNull,
     );
+  });
+
+  test(
+    'explicit reminder time links to an unscheduled todo without scheduling it',
+    () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final todoNotifier = container.read(todoListProvider.notifier);
+      final entry = DiaryEntry(
+        id: 'capture-with-explicit-reminder-time',
+        content: '提醒我复习第三章',
+        timestamp: DateTime(2026, 9, 4, 8),
+        category: 'todo',
+      );
+      final todo = todoNotifier.addTodo('复习第三章', sourceEntryId: entry.id);
+      final confirmation = AiReminderConfirmation(
+        entry: entry,
+        intent: const AiParsedIntent(
+          category: 'todo',
+          reminder: AiReminderCandidate(enabled: true),
+        ),
+      );
+      final chosen = DateTime(2026, 9, 4, 19);
+
+      expect(
+        container
+            .read(allEntriesProvider.notifier)
+            .confirmAiReminder(
+              confirmation,
+              explicitReminderAt: chosen,
+            ),
+        isTrue,
+      );
+      expect(
+        container
+            .read(todoListProvider)
+            .singleWhere((item) => item.id == todo.id)
+            .scheduledAt,
+        isNull,
+      );
+      final rule = container
+          .read(reminderRuleProvider)
+          .singleWhere((item) => item.targetId == todo.id);
+      expect(rule.isCustomReminder, isTrue);
+      expect(rule.targetType, 'todo');
+      expect(rule.anchorTime, chosen);
+      expect(rule.note, '自定义提醒');
+    },
+  );
+
+  test('recurring reminder without a time does not use a default anchor', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final entry = DiaryEntry(
+      id: 'capture-without-recurring-time',
+      content: '每天提醒我背单词',
+      timestamp: DateTime(2026, 9, 4, 8),
+      category: 'todo',
+    );
+    final todo = container
+        .read(todoListProvider.notifier)
+        .addTodo('背单词', sourceEntryId: entry.id);
+    final confirmation = AiReminderConfirmation(
+      entry: entry,
+      intent: const AiParsedIntent(
+        category: 'todo',
+        reminder: AiReminderCandidate(
+          enabled: true,
+          scheduleType: 'daily',
+        ),
+      ),
+    );
+    final notifier = container.read(allEntriesProvider.notifier);
+
+    expect(notifier.confirmAiReminder(confirmation), isFalse);
+    expect(container.read(reminderRuleProvider), isEmpty);
+    expect(
+      notifier.confirmAiReminder(
+        confirmation,
+        explicitReminderAt: DateTime(2026, 9, 4, 19),
+      ),
+      isTrue,
+    );
+    final rule = container
+        .read(reminderRuleProvider)
+        .singleWhere((item) => item.targetId == todo.id);
+    expect(rule.scheduleType, 'daily');
+    expect(rule.anchorTime, DateTime(2026, 9, 4, 19));
+    expect(container.read(todoListProvider).single.scheduledAt, isNull);
   });
 
   test('todo detail edits keep the execution reminder in sync', () {
@@ -461,43 +558,46 @@ void main() {
     expect(notifier.ruleForTarget('event', 'lab')?.status, 'active');
   });
 
-  test('completing a one-off todo archives its reminders and undo restores them', () {
-    final container = ProviderContainer();
-    addTearDown(container.dispose);
-    final todoNotifier = container.read(todoListProvider.notifier);
-    final todo = todoNotifier.addTodo(
-      '交报告',
-      scheduledAt: DateTime(2026, 9, 8, 19),
-      deadline: DateTime(2026, 9, 10, 23, 59),
-    );
-    final ruleNotifier = container.read(reminderRuleProvider.notifier);
-    ruleNotifier.addRule(
-      ReminderRule(
-        id: 'todo-execution-completion',
-        title: todo.title,
-        targetType: 'todo',
-        targetId: todo.id,
-        note: '事项提醒',
-        anchorTime: todo.scheduledAt,
-      ),
-    );
+  test(
+    'completing a one-off todo archives its reminders and undo restores them',
+    () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final todoNotifier = container.read(todoListProvider.notifier);
+      final todo = todoNotifier.addTodo(
+        '交报告',
+        scheduledAt: DateTime(2026, 9, 8, 19),
+        deadline: DateTime(2026, 9, 10, 23, 59),
+      );
+      final ruleNotifier = container.read(reminderRuleProvider.notifier);
+      ruleNotifier.addRule(
+        ReminderRule(
+          id: 'todo-execution-completion',
+          title: todo.title,
+          targetType: 'todo',
+          targetId: todo.id,
+          note: '事项提醒',
+          anchorTime: todo.scheduledAt,
+        ),
+      );
 
-    todoNotifier.toggleTodo(todo.id);
+      todoNotifier.toggleTodo(todo.id);
 
-    final archived = container
-        .read(reminderRuleProvider)
-        .firstWhere((rule) => rule.id == 'todo-execution-completion');
-    expect(archived.status, 'archived');
-    expect(archived.archivedByCompletion, isTrue);
+      final archived = container
+          .read(reminderRuleProvider)
+          .firstWhere((rule) => rule.id == 'todo-execution-completion');
+      expect(archived.status, 'archived');
+      expect(archived.archivedByCompletion, isTrue);
 
-    todoNotifier.toggleTodo(todo.id);
+      todoNotifier.toggleTodo(todo.id);
 
-    final restored = container
-        .read(reminderRuleProvider)
-        .firstWhere((rule) => rule.id == 'todo-execution-completion');
-    expect(restored.status, 'active');
-    expect(restored.archivedByCompletion, isFalse);
-  });
+      final restored = container
+          .read(reminderRuleProvider)
+          .firstWhere((rule) => rule.id == 'todo-execution-completion');
+      expect(restored.status, 'active');
+      expect(restored.archivedByCompletion, isFalse);
+    },
+  );
 
   test('completing a recurring todo keeps its routine reminder active', () {
     final container = ProviderContainer();
@@ -566,11 +666,15 @@ void main() {
     notifier.restoreCompletedRulesForTarget('event', 'lab');
     final restored = container.read(reminderRuleProvider);
     expect(
-      restored.firstWhere((rule) => rule.id == 'active-before-completion').status,
+      restored
+          .firstWhere((rule) => rule.id == 'active-before-completion')
+          .status,
       'active',
     );
     expect(
-      restored.firstWhere((rule) => rule.id == 'paused-before-completion').status,
+      restored
+          .firstWhere((rule) => rule.id == 'paused-before-completion')
+          .status,
       'paused',
     );
   });

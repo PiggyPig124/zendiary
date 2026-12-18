@@ -83,4 +83,28 @@ void main() {
     expect(first, 1);
     expect(second, first);
   });
+
+  test('opening reminder repair adds a separate start notification', () async {
+    final todo = TodoTask(
+      id: 'migration-opening-todo',
+      title: '完成线上小测',
+      createdAt: DateTime(2026, 9, 1),
+      opensAt: DateTime(2026, 9, 18, 21),
+      deadline: DateTime(2026, 9, 20, 21),
+    );
+    await Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
+
+    await DataMigrationService.migrateIfNeeded();
+
+    final rules = Hive.box(DBService.reminderRuleBoxName).values
+        .whereType<Map>()
+        .map(ReminderRule.fromJson)
+        .where((rule) => rule.targetId == todo.id)
+        .toList();
+    expect(rules, hasLength(2));
+    final opening = rules.singleWhere((rule) => rule.note == '开放提醒');
+    expect(opening.anchorTime, todo.opensAt);
+    expect(opening.advanceMinutes, [0]);
+    expect(rules.any((rule) => rule.note!.contains('截止')), isTrue);
+  });
 }

@@ -43,14 +43,14 @@ class TodayMissedSection extends StatelessWidget {
                 Expanded(
                   child: Text(
                     '安排已过，尚未完成 (${todos.length})',
-                    style: ZenTheme.labelMedium,
+                    style: ZenTheme.headingSection,
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 6),
-            const Text('没做完也没关系，重新安排或先保留为待办。'),
-            const SizedBox(height: 4),
+            const Text('没做完也没关系，重新安排或先保留为待办。', style: ZenTheme.bodyMain),
+            const SizedBox(height: 2),
             ...todos.map(_item),
           ],
         ),

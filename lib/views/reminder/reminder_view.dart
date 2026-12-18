@@ -49,13 +49,13 @@ class _ReminderViewState extends ConsumerState<ReminderView> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: ZenTheme.interactiveBrown,
-                  borderRadius: BorderRadius.circular(10),
+                  color: ZenTheme.accentGreen,
+                  borderRadius: BorderRadius.circular(ZenTheme.radiusBadge),
                 ),
                 child: Text(
                   '$activeCount',
-                  style: const TextStyle(
-                    fontSize: 11,
+                  style: ZenTheme.textStyle(
+                    fontSize: 12,
                     color: ZenTheme.contentOnAccent,
                     fontWeight: FontWeight.w600,
                   ),
@@ -112,7 +112,7 @@ class _ReminderViewState extends ConsumerState<ReminderView> {
                   ),
                 )
               : ListView(
-                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 36),
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
                   children: [
                     if (strongRules.isNotEmpty) ...[
                       _ReminderGroup(
@@ -127,7 +127,7 @@ class _ReminderViewState extends ConsumerState<ReminderView> {
                             _showReminderDialog(context, ref, rule),
                         onToggleSelect: _toggleSelection,
                       ),
-                      const SizedBox(height: 14),
+                      const SizedBox(height: 12),
                     ],
                     if (normalRules.isNotEmpty) ...[
                       _ReminderGroup(
@@ -142,7 +142,7 @@ class _ReminderViewState extends ConsumerState<ReminderView> {
                             _showReminderDialog(context, ref, rule),
                         onToggleSelect: _toggleSelection,
                       ),
-                      const SizedBox(height: 14),
+                      const SizedBox(height: 12),
                     ],
                     if (silentRules.isNotEmpty) ...[
                       _ReminderGroup(
@@ -301,10 +301,10 @@ class _ReminderGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(ZenTheme.cardPadding),
       decoration: BoxDecoration(
         color: ZenTheme.backgroundCard,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
         border: Border.all(color: ZenTheme.borderCard),
       ),
       child: Column(
@@ -316,11 +316,7 @@ class _ReminderGroup extends StatelessWidget {
               const SizedBox(width: 8),
               Text(
                 title,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: color,
-                ),
+                style: ZenTheme.headingSection.copyWith(color: color),
               ),
               const Spacer(),
               Text(
@@ -386,12 +382,12 @@ class _ReminderTile extends ConsumerWidget {
         : '提前 ${rule.advanceMinutes.first} 分钟';
 
     return Opacity(
-      opacity: rule.isActive ? 1.0 : 0.45,
+      opacity: rule.isActive ? 1.0 : 0.72,
       child: InkWell(
         borderRadius: BorderRadius.circular(6),
         onTap: isSelecting ? onToggleSelect : onEdit,
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 7),
+          padding: const EdgeInsets.symmetric(vertical: 6),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -399,7 +395,7 @@ class _ReminderTile extends ConsumerWidget {
                 Checkbox(
                   value: isSelected,
                   onChanged: (_) => onToggleSelect(),
-                  activeColor: ZenTheme.interactiveBrown,
+                  activeColor: ZenTheme.interactivePrimary,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   visualDensity: VisualDensity.compact,
                 ),
@@ -419,10 +415,8 @@ class _ReminderTile extends ConsumerWidget {
                       ? '小事'
                       : '普通',
                   textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 11,
+                  style: ZenTheme.chipText.copyWith(
                     fontWeight: FontWeight.w600,
-                    color: ZenTheme.interactiveBrown,
                   ),
                 ),
               ),
@@ -504,9 +498,7 @@ class _ZenToggle extends StatelessWidget {
         padding: const EdgeInsets.all(3),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(11),
-          color: value
-              ? ZenTheme.accentMatcha
-              : ZenTheme.borderWarm,
+          color: value ? ZenTheme.accentMatcha : ZenTheme.borderWarm,
         ),
         child: AnimatedAlign(
           duration: const Duration(milliseconds: 200),
@@ -610,10 +602,7 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text(
-        _isEdit ? '编辑提醒' : '新建提醒',
-        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
+      title: Text(_isEdit ? '编辑提醒' : '新建提醒', style: ZenTheme.headingDialog),
       content: SizedBox(
         width: 460,
         child: SingleChildScrollView(
@@ -624,11 +613,7 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
               TextField(
                 controller: _titleCtrl,
                 maxLines: 3,
-                style: const TextStyle(fontSize: 14),
-                decoration: const InputDecoration(
-                  labelText: '提醒内容',
-                  border: OutlineInputBorder(),
-                ),
+                decoration: const InputDecoration(labelText: '提醒内容'),
               ),
               const SizedBox(height: 14),
               _segRow(
@@ -692,13 +677,7 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
                 ),
               ],
               const SizedBox(height: 12),
-              const Text(
-                '提前提醒',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: ZenTheme.interactiveBrown,
-                ),
-              ),
+              const Text('提前提醒', style: ZenTheme.headingSection),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
@@ -717,10 +696,8 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
                     child: TextField(
                       controller: _customAdvanceCtrl,
                       keyboardType: TextInputType.number,
-                      style: const TextStyle(fontSize: 14),
                       decoration: const InputDecoration(
                         labelText: '自定义分钟',
-                        border: OutlineInputBorder(),
                         isDense: true,
                       ),
                     ),
@@ -749,7 +726,15 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
         ),
-        ElevatedButton(onPressed: _submit, child: const Text('保存')),
+        ElevatedButton(
+          onPressed: _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: ZenTheme.accentGreen,
+            foregroundColor: ZenTheme.contentOnAccent,
+            minimumSize: const Size(40, 40),
+          ),
+          child: const Text('保存'),
+        ),
       ],
     );
   }
@@ -763,35 +748,23 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
   ) {
     return Row(
       children: [
-        SizedBox(
-          width: 54,
-          child: Text(
-            label,
-            style: const TextStyle(
-              fontSize: 13,
-              color: ZenTheme.interactiveBrown,
-            ),
-          ),
-        ),
+        SizedBox(width: 54, child: Text(label, style: ZenTheme.labelMedium)),
         Expanded(
           child: SegmentedButton<String>(
             segments: options
                 .map(
                   (o) => ButtonSegment<String>(
                     value: o,
-                    label: Text(
-                      labels[o] ?? o,
-                      style: const TextStyle(fontSize: 13),
-                    ),
+                    label: Text(labels[o] ?? o, style: ZenTheme.chipText),
                   ),
                 )
                 .toList(),
             selected: {value},
             onSelectionChanged: (s) => onChanged(s.first),
             style: SegmentedButton.styleFrom(
-              foregroundColor: ZenTheme.interactiveBrown,
-                    selectedForegroundColor: ZenTheme.contentOnAccent,
-              selectedBackgroundColor: ZenTheme.interactiveBrown,
+              foregroundColor: ZenTheme.textMuted,
+              selectedForegroundColor: ZenTheme.textHeading,
+              selectedBackgroundColor: ZenTheme.interactivePressed,
             ),
           ),
         ),
@@ -805,12 +778,10 @@ class _ReminderEditDialogState extends State<ReminderEditDialog> {
       label: Text(label),
       selected: selected,
       onSelected: (_) => _toggleAdvance(minutes),
-      selectedColor: ZenTheme.interactiveBrown,
+      selectedColor: ZenTheme.interactivePressed,
       labelStyle: TextStyle(
-        color: selected
-            ? ZenTheme.contentOnAccent
-            : ZenTheme.interactiveBrown,
-        fontSize: 13,
+        color: selected ? ZenTheme.textHeading : ZenTheme.textMuted,
+        fontSize: 12,
       ),
       showCheckmark: false,
     );

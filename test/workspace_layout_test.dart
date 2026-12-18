@@ -152,11 +152,11 @@ void main() {
       expect(find.text('待办 (8)'), findsOneWidget);
       expect(find.text('现在安排'), findsNothing);
       await tester.scrollUntilVisible(
-        find.text('固定时间'),
+        find.text('今日日程'),
         250,
         scrollable: find.byType(Scrollable).first,
       );
-      expect(find.text('固定时间'), findsOneWidget);
+      expect(find.text('今日日程'), findsOneWidget);
       expect(find.text('下一节课'), findsAtLeastNWidgets(1));
     }
 
@@ -206,7 +206,7 @@ void main() {
 
     expect(find.text('夜间实验室'), findsOneWidget);
     expect(find.text('清晨测验'), findsOneWidget);
-    expect(find.text('固定时间'), findsOneWidget);
+    expect(find.text('今日日程'), findsOneWidget);
     addTearDown(() => tester.binding.setSurfaceSize(null));
   });
 
@@ -284,7 +284,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('计划'), findsOneWidget);
+    expect(find.text('日历'), findsOneWidget);
     expect(find.text('手机端课程'), findsOneWidget);
     expect(find.byTooltip('批量改期'), findsOneWidget);
 
@@ -292,7 +292,7 @@ void main() {
   });
 
   testWidgets(
-    'Plan can reveal unscheduled tasks beyond the compact first page',
+    'Plan hides scheduling prompts while retaining unscheduled tasks',
     (tester) async {
       final now = DateTime.now();
       final todos = List.generate(
@@ -322,15 +322,67 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('显示其余 1 项'), findsOneWidget);
       expect(find.text('待安排任务 8'), findsNothing);
-      await tester.tap(find.text('显示其余 1 项'));
-      await tester.pumpAndSettle();
-      expect(find.text('待安排任务 8'), findsOneWidget);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(PlanView)),
+      );
+      expect(container.read(todoListProvider), todos);
+      expect(find.text('可选：排进日程'), findsNothing);
+      expect(find.text('收起'), findsNothing);
+      expect(find.text('未安排待办 · 9 项'), findsNothing);
       expect(tester.takeException(), isNull);
       addTearDown(() => tester.binding.setSurfaceSize(null));
     },
   );
+
+  testWidgets('Plan omits the unscheduled strip without removing any tasks', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final todos = [
+      TodoTask(id: 'free-plan-task', title: '没有时间边界', createdAt: now),
+      TodoTask(
+        id: 'opening-bound-task',
+        title: '已有开放时间',
+        createdAt: now,
+        opensAt: now.add(const Duration(days: 30)),
+      ),
+      TodoTask(
+        id: 'deadline-bound-task',
+        title: '已有截止时间',
+        createdAt: now,
+        deadline: now.add(const Duration(days: 31)),
+      ),
+    ];
+
+    await tester.binding.setSurfaceSize(const Size(1200, 760));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          timelineEntriesProvider.overrideWith((ref) => const []),
+          todoListProvider.overrideWith(() => _LayoutTodoNotifier(todos)),
+          reminderRuleProvider.overrideWith(_LayoutReminderRuleNotifier.new),
+          uiDensityProvider.overrideWith(_LayoutDensityNotifier.new),
+          dayBoundaryProvider.overrideWith(_LayoutDayBoundaryNotifier.new),
+        ],
+        child: MaterialApp(
+          theme: ZenTheme.lightTheme,
+          home: const Scaffold(body: PlanView()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('没有时间边界'), findsNothing);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(PlanView)),
+    );
+    expect(container.read(todoListProvider), todos);
+    expect(find.text('已有开放时间'), findsNothing);
+    expect(find.text('已有截止时间'), findsNothing);
+    expect(find.text('未安排待办 · 1 项'), findsNothing);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+  });
 
   testWidgets(
     'Plan batch reschedule includes each visible occurrence of a recurring event',
@@ -488,6 +540,8 @@ void main() {
   testWidgets('Global search uses one result for a duplicated note source', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final capturedAt = DateTime(2026, 9, 4, 14);
     final diaryNote = DiaryEntry(
       id: 'search-shared-note',
@@ -517,6 +571,12 @@ void main() {
         ],
         child: MaterialApp(
           theme: ZenTheme.lightTheme,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(1.6)),
+            child: child!,
+          ),
           home: const Scaffold(body: SearchOverlay()),
         ),
       ),
@@ -534,6 +594,15 @@ void main() {
       ),
       findsOneWidget,
     );
+    final title = tester.widget<RichText>(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is RichText && widget.text.toPlainText() == '离散数学复习提纲',
+      ),
+    );
+    expect(title.textScaler.scale(14), closeTo(22.4, 0.01));
+    expect(find.text('关闭').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -545,7 +614,7 @@ void main() {
         title: '今天必须交但明天安排',
         createdAt: now,
         scheduledAt: now.add(const Duration(days: 1)),
-        deadline: now.add(const Duration(hours: 2)),
+        deadline: DateTime(now.year, now.month, now.day, 23, 59),
       );
 
       await tester.pumpWidget(

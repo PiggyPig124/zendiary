@@ -8,6 +8,7 @@ import '../core/database/db_service.dart';
 import '../models/ai_settings.dart';
 import 'pending_action_service.dart';
 import 'pending_confirmation_service.dart';
+import 'sync_service.dart';
 
 class LocalBackupPreview {
   final String filePath;
@@ -39,7 +40,30 @@ class LocalBackupImportResult {
   });
 }
 
+class AutoBackupStatus {
+  final DateTime? lastSuccessAt;
+  final String? lastError;
+  final String? lastAttemptDay;
+
+  const AutoBackupStatus({
+    required this.lastSuccessAt,
+    required this.lastError,
+    required this.lastAttemptDay,
+  });
+
+  bool get hasFailure => lastError != null && lastError!.trim().isNotEmpty;
+}
+
 class LocalDataService {
+  static const String autoBackupAttemptDayKey =
+      'zendiary_auto_backup_attempt_day';
+  static const String autoBackupLastSuccessKey =
+      'zendiary_auto_backup_last_success_at';
+  static const String autoBackupLastErrorKey =
+      'zendiary_auto_backup_last_error';
+  static const String autoBackupPrefix = 'zendiary_auto_backup_';
+  static const int automaticBackupRetention = 7;
+
   static const List<String> boxNames = [
     DBService.diaryBoxName,
     DBService.todoBoxName,
@@ -73,27 +97,32 @@ class LocalDataService {
     return {for (final name in boxNames) name: Hive.box(name).path};
   }
 
-  static Future<File> exportBackup() async {
-    final docs = await documentsDirectory();
-    final backupDir = Directory(
-      '${docs.path}${Platform.pathSeparator}zendiary_backups',
-    );
+  static Future<File> exportBackup({
+    bool automatic = false,
+    DateTime? now,
+    Directory? backupDirectory,
+  }) async {
+    final docs = backupDirectory == null ? await documentsDirectory() : null;
+    final backupDir =
+        backupDirectory ??
+        Directory('${docs!.path}${Platform.pathSeparator}zendiary_backups');
     if (!await backupDir.exists()) {
       await backupDir.create(recursive: true);
     }
 
-    final now = DateTime.now();
-    final stamp = now
+    final exportedAt = now ?? DateTime.now();
+    final stamp = exportedAt
         .toIso8601String()
         .replaceAll(':', '-')
         .replaceAll('.', '-');
     final file = File(
-      '${backupDir.path}${Platform.pathSeparator}zendiary_backup_$stamp.json',
+      '${backupDir.path}${Platform.pathSeparator}'
+      '${automatic ? autoBackupPrefix : 'zendiary_backup_'}$stamp.json',
     );
 
     final payload = <String, dynamic>{
       'app': 'ZenDiary',
-      'exportedAt': now.toIso8601String(),
+      'exportedAt': exportedAt.toIso8601String(),
       'boxes': {
         for (final name in boxNames)
           name: _backupBox(name, Hive.box(name).toMap()),
@@ -105,6 +134,105 @@ class LocalDataService {
       encoding: utf8,
     );
     return file;
+  }
+
+  /// Creates at most one low-noise local backup per calendar day. The attempt
+  /// marker is written before the export so a read-only or full disk cannot
+  /// cause a startup loop to retry on every launch. All errors are recorded
+  /// and returned as status; callers should never make startup depend on this.
+  static Future<AutoBackupStatus> runAutomaticBackup({
+    DateTime? now,
+    Directory? backupDirectory,
+    int keep = automaticBackupRetention,
+  }) async {
+    final current = now ?? DateTime.now();
+    final day = automaticBackupDay(current);
+    try {
+      final settings = Hive.box(DBService.settingsBoxName);
+      final previousDay = settings.get(autoBackupAttemptDayKey)?.toString();
+      if (previousDay == day) return readAutoBackupStatus();
+      await settings.put(autoBackupAttemptDayKey, day);
+      try {
+        final file = await exportBackup(
+          automatic: true,
+          now: current,
+          backupDirectory: backupDirectory,
+        );
+        await pruneAutomaticBackups(file.parent, keep: keep);
+        await settings.put(autoBackupLastSuccessKey, current.toIso8601String());
+        await settings.delete(autoBackupLastErrorKey);
+      } catch (error) {
+        await settings.put(autoBackupLastErrorKey, error.toString());
+      }
+      return readAutoBackupStatus();
+    } catch (error) {
+      // In particular, a partially initialized Hive profile must not prevent
+      // the rest of the application from opening.
+      return AutoBackupStatus(
+        lastSuccessAt: null,
+        lastError: error.toString(),
+        lastAttemptDay: day,
+      );
+    }
+  }
+
+  static AutoBackupStatus readAutoBackupStatus() {
+    if (!Hive.isBoxOpen(DBService.settingsBoxName)) {
+      return const AutoBackupStatus(
+        lastSuccessAt: null,
+        lastError: null,
+        lastAttemptDay: null,
+      );
+    }
+    final settings = Hive.box(DBService.settingsBoxName);
+    return AutoBackupStatus(
+      lastSuccessAt: DateTime.tryParse(
+        settings.get(autoBackupLastSuccessKey)?.toString() ?? '',
+      ),
+      lastError: settings.get(autoBackupLastErrorKey)?.toString(),
+      lastAttemptDay: settings.get(autoBackupAttemptDayKey)?.toString(),
+    );
+  }
+
+  static String automaticBackupDay(DateTime value) =>
+      '${value.year.toString().padLeft(4, '0')}-'
+      '${value.month.toString().padLeft(2, '0')}-'
+      '${value.day.toString().padLeft(2, '0')}';
+
+  static bool shouldRunAutomaticBackup({
+    required String? lastAttemptDay,
+    required DateTime now,
+  }) => lastAttemptDay != automaticBackupDay(now);
+
+  static Future<void> pruneAutomaticBackups(
+    Directory directory, {
+    int keep = automaticBackupRetention,
+  }) async {
+    if (keep < 0) keep = 0;
+    if (!await directory.exists()) return;
+    final files = <File>[];
+    await for (final entity in directory.list()) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.isEmpty
+          ? entity.path
+          : Uri.decodeComponent(entity.uri.pathSegments.last);
+      if (name.startsWith(autoBackupPrefix) && name.endsWith('.json')) {
+        files.add(entity);
+      }
+    }
+    files.sort((left, right) {
+      final leftTime = left.statSync().modified;
+      final rightTime = right.statSync().modified;
+      return rightTime.compareTo(leftTime);
+    });
+    for (final file in files.skip(keep)) {
+      try {
+        await file.delete();
+      } on FileSystemException {
+        // Retention is best-effort and should never turn a valid backup into
+        // a reported export failure.
+      }
+    }
   }
 
   static Future<LocalBackupPreview> previewBackupFile(String path) async {
@@ -131,6 +259,7 @@ class LocalDataService {
   /// 清空所有本地数据（所有 Hive box + 数据目录配置），
   /// 将软件恢复到刚安装的初始状态。
   static Future<void> clearAllData() async {
+    await SyncService.instance?.disconnect();
     for (final name in boxNames) {
       await Hive.box(name).clear();
     }
@@ -141,6 +270,7 @@ class LocalDataService {
   /// the selected storage directory. This is the safe reset exposed in the
   /// redesigned settings screen.
   static Future<void> clearV2Workspace() async {
+    await SyncService.instance?.disconnect();
     for (final name in v2ContentBoxNames) {
       await Hive.box(name).clear();
     }
@@ -151,6 +281,10 @@ class LocalDataService {
     // Low-load mode is also workspace state; carrying it into an empty
     // workspace would make the new Today page look muted with no reason.
     await Hive.box(DBService.settingsBoxName).delete('low_load_status');
+    await Hive.box(DBService.settingsBoxName).delete('ai_chat_sessions_v1');
+    await Hive.box(
+      DBService.settingsBoxName,
+    ).delete('workspace_action_change_log_v1');
   }
 
   static Future<LocalBackupImportResult> importBackupFile(String path) async {
@@ -167,10 +301,15 @@ class LocalDataService {
 
     final boxes = _readBoxes(payload);
     final counts = <String, int>{};
+    // Validate every section before modifying local data. A malformed later
+    // section must not leave an earlier section partially imported.
+    final validatedBoxes = {
+      for (final name in boxNames) name: _boxValues(boxes, name),
+    };
     var imported = 0;
 
     for (final name in boxNames) {
-      final values = _boxValues(boxes, name);
+      final values = validatedBoxes[name]!;
       counts[name] = values.length;
       final box = Hive.box(name);
       for (final entry in values.entries) {
@@ -219,9 +358,13 @@ class LocalDataService {
     };
     // Manual imports may point at a pre-2.0 backup. We only read that alias
     // when the v2 key is absent; startup never opens or migrates legacy boxes.
-    final raw =
-        boxes[boxName] ?? (legacyName == null ? null : boxes[legacyName]);
-    if (raw == null) return const {};
+    final selectedName = boxes.containsKey(boxName)
+        ? boxName
+        : legacyName != null && boxes.containsKey(legacyName)
+        ? legacyName
+        : null;
+    if (selectedName == null) return const {};
+    final raw = boxes[selectedName];
     if (raw is Map<String, dynamic>) return raw;
     if (raw is Map) return Map<String, dynamic>.from(raw);
     throw FormatException('$boxName 数据格式不正确');
@@ -298,6 +441,14 @@ class LocalDataService {
       final safe = <String, dynamic>{};
       for (final entry in values.entries) {
         final key = entry.key.toString();
+        // Automatic-backup bookkeeping belongs to this installation, not to
+        // a migrated workspace. Carrying it across devices could suppress a
+        // first backup or display a misleading old timestamp.
+        if (key == autoBackupAttemptDayKey ||
+            key == autoBackupLastSuccessKey ||
+            key == autoBackupLastErrorKey) {
+          continue;
+        }
         safe[key] = key == 'ai_settings' && entry.value is Map
             ? sanitizeAiSettingsForBackup(entry.value as Map)
             : _jsonSafeValue(entry.value);

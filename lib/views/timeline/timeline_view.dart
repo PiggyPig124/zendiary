@@ -9,6 +9,7 @@ import '../../models/reminder_rule.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/reminder_rule_provider.dart';
 import '../../services/recurrence_service.dart';
+import '../../services/inbox_capture_trace_service.dart';
 import '../common/multi_select_bar.dart';
 import 'day_view.dart';
 import 'month_view.dart';
@@ -357,19 +358,8 @@ class _TopBar extends ConsumerWidget {
     final title = _title();
     final subtitle = _subtitle();
 
-    return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            ZenTheme.backgroundCanvas,
-            ZenTheme.backgroundWarm.withValues(alpha: 0.1),
-          ],
-        ),
-        border: const Border(bottom: BorderSide(color: ZenTheme.borderCard)),
-      ),
-      padding: const EdgeInsets.fromLTRB(20, 10, 16, 10),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       child: Row(
         children: [
           Expanded(
@@ -441,10 +431,11 @@ class _TopBar extends ConsumerWidget {
                           .set(value.first);
                     },
                     style: SegmentedButton.styleFrom(
-                      foregroundColor: ZenTheme.interactiveBrown,
-                      selectedForegroundColor: ZenTheme.contentOnAccent,
-                      selectedBackgroundColor: ZenTheme.interactiveBrown,
+                      foregroundColor: ZenTheme.textMuted,
+                      selectedForegroundColor: ZenTheme.accentGreen,
+                      selectedBackgroundColor: ZenTheme.statusSuccessLightBg,
                       backgroundColor: ZenTheme.backgroundWarm,
+                      side: const BorderSide(color: ZenTheme.borderSubtle),
                       animationDuration: const Duration(milliseconds: 200),
                     ),
                   ),
@@ -592,8 +583,24 @@ class _TopBar extends ConsumerWidget {
     }
     ref.read(selectedDayProvider.notifier).set(data.eventTime);
     if (!context.mounted) return;
+    final overlaps = entry == null
+        ? const []
+        : InboxCaptureTraceService.build(
+            sourceText: data.content,
+            result: DiaryAddResult(
+              DiaryAddOutcome.aiUpdated,
+              entryId: entry.id,
+            ),
+            entries: ref.read(allEntriesProvider),
+            todos: const [],
+            notes: const [],
+            rules: ref.read(reminderRuleProvider),
+          ).overlaps;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已添加到时间线'), duration: Duration(seconds: 2)),
+      SnackBar(
+        content: Text(overlaps.isEmpty ? '已添加到时间线' : '已添加，与其他安排时间重叠，可以保留或修改。'),
+        duration: const Duration(seconds: 4),
+      ),
     );
   }
 }
@@ -615,78 +622,91 @@ class _TimelineEventTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return GestureDetector(
-      onTap: isSelecting ? onToggleSelected : null,
-      onLongPress: onToggleSelected,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.fromLTRB(14, 12, 6, 14),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? ZenTheme.backgroundMuted
-              : ZenTheme.backgroundCard,
-          borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
-          border: Border.all(color: ZenTheme.borderCard),
-          boxShadow: [ZenTheme.shadowSubtle()],
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (isSelecting) ...[
-              Checkbox(
-                value: isSelected,
-                onChanged: (_) => onToggleSelected(),
-                activeColor: ZenTheme.interactiveBrown,
-              ),
-              const SizedBox(width: 6),
-            ],
-            SizedBox(
-              width: 56,
-              child: Text(
-                DateFormat('HH:mm').format(entry.sortTime),
-                style: ZenTheme.textStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                  color: ZenTheme.textMuted,
-                ),
-              ),
-            ),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (entry.location != null && entry.location!.isNotEmpty) ...[
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.location_on_outlined,
-                          size: 12,
-                          color: ZenTheme.textMuted,
-                        ),
-                        const SizedBox(width: 4),
-                        Flexible(
-                          child: Text(
-                            entry.location!,
-                            overflow: TextOverflow.ellipsis,
-                            style: ZenTheme.labelSmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                  ],
-                  Text(
-                    entry.aiSummary ?? entry.content,
-                    style: ZenTheme.textStyle(
-                      fontSize: 15,
-                      height: 1.6,
-                      color: ZenTheme.textHeading,
+    return Material(
+      color: ZenTheme.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
+        focusColor: ZenTheme.accentMatcha.withValues(alpha: 0.08),
+        hoverColor: ZenTheme.backgroundMuted,
+        onTap: isSelecting ? onToggleSelected : null,
+        onLongPress: onToggleSelected,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.fromLTRB(10, 8, 6, 10),
+          decoration: BoxDecoration(
+            color: isSelected
+                ? ZenTheme.backgroundMuted
+                : ZenTheme.backgroundCard,
+            borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
+            border: Border.all(color: ZenTheme.borderCard),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (isSelecting) ...[
+                SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: Center(
+                    child: Checkbox(
+                      value: isSelected,
+                      onChanged: (_) => onToggleSelected(),
+                      activeColor: ZenTheme.interactiveBrown,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                   ),
-                ],
+                ),
+                const SizedBox(width: 6),
+              ],
+              SizedBox(
+                width: 56,
+                child: Text(
+                  DateFormat('HH:mm').format(entry.sortTime),
+                  style: ZenTheme.textStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: ZenTheme.textMuted,
+                  ),
+                ),
               ),
-            ),
-          ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (entry.location != null &&
+                        entry.location!.isNotEmpty) ...[
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.location_on_outlined,
+                            size: 12,
+                            color: ZenTheme.textMuted,
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              entry.location!,
+                              overflow: TextOverflow.ellipsis,
+                              style: ZenTheme.labelSmall,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                    ],
+                    Text(
+                      entry.aiSummary ?? entry.content,
+                      style: ZenTheme.textStyle(
+                        fontSize: 15,
+                        height: 1.6,
+                        color: ZenTheme.textHeading,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

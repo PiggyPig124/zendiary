@@ -8,6 +8,30 @@ import 'package:zendiary/models/ai_parsed_intent.dart';
 
 void main() {
   final now = DateTime(2026, 9, 5, 10);
+  test(
+    'completed-on partitions by actual completion day, not creation or plan',
+    () {
+      final done = TodoTask(
+        id: 'done',
+        title: '完成的报告',
+        createdAt: now.subtract(const Duration(days: 20)),
+        isCompleted: true,
+        completedAt: now,
+        scheduledAt: now.subtract(const Duration(days: 1)),
+      );
+      final legacy = TodoTask(
+        id: 'legacy',
+        title: '旧完成记录',
+        createdAt: now,
+        isCompleted: true,
+      );
+      final list = TodayListService.build(todos: [done, legacy], now: now);
+      expect(list.completedOn(now), [done]);
+      expect(list.completed, contains(legacy));
+      expect(list.completedOn(now.add(const Duration(days: 1))), isEmpty);
+      expect(list.actionable, isEmpty);
+    },
+  );
   TodoTask task(
     String id, {
     TaskKind kind = TaskKind.ordinary,
@@ -44,7 +68,7 @@ void main() {
         TodayListService.build(
           todos: [quiz],
           now: now.subtract(const Duration(seconds: 1)),
-        ).later,
+        ).upcoming,
         [quiz],
       );
       for (final time in [now, now.add(const Duration(days: 1))]) {
@@ -102,7 +126,7 @@ void main() {
   );
 
   test(
-    'actual opening is a hard boundary regardless of attention and schedule',
+    'visible upcoming work stays locked regardless of attention and schedule',
     () {
       final locked = task(
         'locked',
@@ -110,7 +134,95 @@ void main() {
         scheduled: now,
         opening: now.add(const Duration(hours: 2)),
       );
-      expect(TodayListService.build(todos: [locked], now: now).later, [locked]);
+      final list = TodayListService.build(todos: [locked], now: now);
+      expect(list.upcoming, [locked]);
+      expect(list.actionable, isEmpty);
+      expect(TodayMissedService.build(todos: [locked], now: now), isEmpty);
+    },
+  );
+
+  test(
+    'assignment is visible a calendar week before opening, not only at opening',
+    () {
+      final assignment = task(
+        'GE2262 Assignment 2',
+        kind: TaskKind.timed,
+        opening: DateTime(2026, 11, 13, 21),
+        attention: DateTime(2026, 11, 13),
+        due: DateTime(2026, 11, 15, 21),
+      );
+      expect(
+        TodayListService.build(
+          todos: [assignment],
+          now: DateTime(2026, 11, 5, 23, 59),
+        ).later,
+        [assignment],
+      );
+      for (final time in [
+        DateTime(2026, 11, 6),
+        DateTime(2026, 11, 11),
+        DateTime(2026, 11, 13, 20, 59),
+      ]) {
+        final list = TodayListService.build(
+          todos: [assignment, assignment],
+          now: time,
+        );
+        expect(list.upcoming, [assignment]);
+        expect(list.actionable, isEmpty);
+        expect(list.later, isEmpty);
+        expect(list.outstandingCount, 1);
+      }
+      final label = TodayListService.reason(assignment, DateTime(2026, 11, 11));
+      expect(label, contains('尚未开放 · 11/13 21:00 开放'));
+      expect(label, contains('11/15 21:00 截止'));
+      expect(
+        TodayListService.build(
+          todos: [assignment],
+          now: assignment.opensAt!,
+        ).actionable,
+        [assignment],
+      );
+      expect(
+        TodayListService.build(
+          todos: [assignment],
+          now: assignment.deadline!,
+        ).expired,
+        [assignment],
+      );
+      expect(assignment.opensAt, DateTime(2026, 11, 13, 21));
+      expect(assignment.scheduledAt, isNull);
+    },
+  );
+
+  test(
+    'earlier confirmed attention can reveal work before the automatic preview',
+    () {
+      final report = task(
+        'report',
+        kind: TaskKind.preparation,
+        attention: now,
+        opening: now.add(const Duration(days: 20)),
+        due: now.add(const Duration(days: 30)),
+      );
+      expect(TodayListService.build(todos: [report], now: now).upcoming, [
+        report,
+      ]);
+      final deferred = report.copyWith(
+        opensAt: now.add(const Duration(days: 3)),
+        attentionDate: now.add(const Duration(days: 1)),
+      );
+      expect(TodayListService.build(todos: [deferred], now: now).later, [
+        deferred,
+      ]);
+      final pending = report.copyWith(attentionConfirmed: false);
+      expect(TodayListService.build(todos: [pending], now: now).pending, [
+        pending,
+      ]);
+      final done = report.copyWith(isCompleted: true);
+      final closed = report.copyWith(isArchived: true);
+      final list = TodayListService.build(todos: [done, closed], now: now);
+      expect(list.upcoming, isEmpty);
+      expect(list.completed, [done]);
     },
   );
 

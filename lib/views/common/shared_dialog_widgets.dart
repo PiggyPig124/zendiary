@@ -34,7 +34,7 @@ class WeekdayPicker extends StatelessWidget {
           width: 54,
           child: Text(
             '星期',
-            style: TextStyle(fontSize: 13, color: ZenTheme.interactiveBrown),
+            style: TextStyle(fontSize: 12, color: ZenTheme.accentGreen),
           ),
         ),
         Expanded(
@@ -46,7 +46,7 @@ class WeekdayPicker extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
-                      label: Text(day.$2, style: const TextStyle(fontSize: 13)),
+                      label: Text(day.$2, style: const TextStyle(fontSize: 12)),
                       selected: selectedDays.contains(day.$1),
                       onSelected: (sel) {
                         final updated = Set<int>.from(selectedDays);
@@ -58,11 +58,11 @@ class WeekdayPicker extends StatelessWidget {
                         if (updated.isEmpty) updated.add(day.$1);
                         onChanged(updated);
                       },
-                      selectedColor: ZenTheme.interactiveBrown,
+                      selectedColor: ZenTheme.accentGreen,
                       labelStyle: TextStyle(
                         color: selectedDays.contains(day.$1)
                             ? ZenTheme.contentOnAccent
-                            : ZenTheme.interactiveBrown,
+                            : ZenTheme.accentGreen,
                       ),
                       showCheckmark: false,
                     ),
@@ -99,7 +99,7 @@ class EndDatePickerRow extends StatelessWidget {
           width: 54,
           child: Text(
             '截止',
-            style: TextStyle(fontSize: 13, color: ZenTheme.interactiveBrown),
+            style: TextStyle(fontSize: 12, color: ZenTheme.accentGreen),
           ),
         ),
         Expanded(
@@ -109,12 +109,12 @@ class EndDatePickerRow extends StatelessWidget {
               endDate != null
                   ? DateFormat('yyyy-MM-dd').format(endDate!)
                   : '不限',
-              style: const TextStyle(fontSize: 13),
+              style: const TextStyle(fontSize: 12),
             ),
             onPressed: onPick,
             style: OutlinedButton.styleFrom(
               alignment: Alignment.centerLeft,
-              foregroundColor: ZenTheme.interactiveBrown,
+              foregroundColor: ZenTheme.accentGreen,
             ),
           ),
         ),
@@ -124,7 +124,7 @@ class EndDatePickerRow extends StatelessWidget {
             icon: const Icon(Icons.clear, size: 18),
             onPressed: onClear,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(),
+            constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
           ),
         ],
       ],

@@ -1,7 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hive_flutter/hive_flutter.dart';
+import '../services/workspace_repository.dart';
 
-import '../core/database/db_service.dart';
 import '../models/recurrence_override.dart';
 import '../models/reminder_rule.dart';
 import '../services/recurrence_service.dart';
@@ -25,6 +24,7 @@ bool isRoutineTodo(String todoId, List<ReminderRule> rules) {
 ReminderRule? routineRuleForTodo(String todoId, List<ReminderRule> rules) {
   for (final rule in rules) {
     if (rule.targetType == 'todo' &&
+        !rule.isCustomReminder &&
         rule.targetId == todoId &&
         rule.isActive &&
         _isRecurringSchedule(rule.scheduleType)) {
@@ -66,7 +66,9 @@ bool _isRecurringSchedule(String scheduleType) =>
     const ['daily', 'weekly', 'every_n_days', 'monthly'].contains(scheduleType);
 
 String _todoRuleRole(ReminderRule rule) {
+  if (rule.isCustomReminder) return 'custom';
   if (rule.note == '事项提醒') return 'execution';
+  if (rule.note == '开放提醒') return 'opening';
   if (_isRecurringSchedule(rule.scheduleType)) return 'routine';
   return 'deadline';
 }
@@ -94,10 +96,14 @@ final allNonArchivedRulesProvider = Provider<List<ReminderRule>>((ref) {
     });
 });
 
-class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
+class ReminderRuleNotifier extends Notifier<List<ReminderRule>>
+    with WorkspaceListState<ReminderRule> {
   @override
-  List<ReminderRule> build() {
-    final box = Hive.box(DBService.reminderRuleBoxName);
+  String recordId(ReminderRule row) => row.id;
+
+  @override
+  List<ReminderRule> readStoredRows() {
+    final box = repo.reminderBox;
     final rules = <ReminderRule>[];
     for (final value in box.values) {
       if (value is Map) {
@@ -108,21 +114,27 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
     return rules;
   }
 
-  void addRule(ReminderRule rule) {
-    state = [rule, ...state];
-    Hive.box(DBService.reminderRuleBoxName).put(rule.id, rule.toJson());
-  }
+  void addRule(ReminderRule rule) => repo.runGuardedWrite('create', () {
+    workspaceState = [rule, ...state.where((r) => r.id != rule.id)];
+    repo.putReminder(rule);
+  });
 
-  void updateRule(ReminderRule rule) {
+  void updateRule(ReminderRule rule) => repo.runGuardedWrite('update', () {
     final index = state.indexWhere((item) => item.id == rule.id);
     if (index == -1) return;
-    state = [...state.sublist(0, index), rule, ...state.sublist(index + 1)];
-    Hive.box(DBService.reminderRuleBoxName).put(rule.id, rule.toJson());
-  }
+    workspaceState = [
+      ...state.sublist(0, index),
+      rule,
+      ...state.sublist(index + 1),
+    ];
+    repo.putReminder(rule);
+  });
 
   ReminderRule? ruleForTarget(String targetType, String targetId) {
     for (final rule in state) {
-      if (rule.targetType == targetType && rule.targetId == targetId) {
+      if (!rule.isCustomReminder &&
+          rule.targetType == targetType &&
+          rule.targetId == targetId) {
         return rule;
       }
     }
@@ -137,6 +149,18 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
           rule?.targetType == 'todo' &&
           rule?.targetId == todoId &&
           rule?.note == '事项提醒',
+      orElse: () => null,
+    );
+  }
+
+  /// Notification fired when a timed todo becomes available. It is separate
+  /// from both the student's execution plan and the due-date reminder.
+  ReminderRule? ruleForTodoOpening(String todoId) {
+    return state.cast<ReminderRule?>().firstWhere(
+      (rule) =>
+          rule?.targetType == 'todo' &&
+          rule?.targetId == todoId &&
+          rule?.note == '开放提醒',
       orElse: () => null,
     );
   }
@@ -156,13 +180,14 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
 
   void upsertRuleForTarget(ReminderRule rule) {
     final index = state.indexWhere((item) {
+      if (rule.isCustomReminder) return item.id == rule.id;
+      if (item.isCustomReminder) return false;
       if (item.targetType != rule.targetType ||
           item.targetId != rule.targetId) {
         return false;
       }
-      // Todos may own both an execution reminder and a deadline reminder.
-      // They may also own a recurring routine rule. Keep all three roles
-      // separate; event targets still have one rule.
+      // Todos may own execution, opening, deadline and recurring reminders.
+      // Keep every role separate; event targets still have one rule.
       if (rule.targetType == 'todo') {
         return _todoRuleRole(item) == _todoRuleRole(rule);
       }
@@ -311,31 +336,33 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
   bool _sameDay(DateTime a, DateTime b) =>
       a.year == b.year && a.month == b.month && a.day == b.day;
 
-  void archiveRulesForTarget(String targetType, String targetId) {
-    final matched = state.where(
-      (item) => item.targetType == targetType && item.targetId == targetId,
-    );
-    for (final rule in matched) {
-      updateRule(rule.copyWith(status: 'archived'));
-    }
-  }
+  void archiveRulesForTarget(String targetType, String targetId) =>
+      repo.runGuardedWrite('archive', () {
+        final matched = state.where(
+          (item) => item.targetType == targetType && item.targetId == targetId,
+        );
+        for (final rule in matched) {
+          updateRule(rule.copyWith(status: 'archived'));
+        }
+      });
 
   /// Temporarily archives only active reminders because their source item was
   /// completed. A separate marker makes the completion toggle reversible
   /// without restoring reminders that were already paused or disabled.
-  void archiveActiveRulesForCompletion(String targetType, String targetId) {
-    final matched = state.where(
-      (item) =>
-          item.targetType == targetType &&
-          item.targetId == targetId &&
-          item.isActive,
-    );
-    for (final rule in matched) {
-      updateRule(
-        rule.copyWith(status: 'archived', archivedByCompletion: true),
-      );
-    }
-  }
+  void archiveActiveRulesForCompletion(String targetType, String targetId) =>
+      repo.runGuardedWrite('archive', () {
+        final matched = state.where(
+          (item) =>
+              item.targetType == targetType &&
+              item.targetId == targetId &&
+              item.isActive,
+        );
+        for (final rule in matched) {
+          updateRule(
+            rule.copyWith(status: 'archived', archivedByCompletion: true),
+          );
+        }
+      });
 
   /// Temporarily archives only one-off reminders when a todo is completed.
   /// Recurring routines must stay active so their next occurrence can still
@@ -343,7 +370,7 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
   void archiveActiveOneOffRulesForCompletion(
     String targetType,
     String targetId,
-  ) {
+  ) => repo.runGuardedWrite('archive', () {
     final matched = state.where(
       (item) =>
           item.targetType == targetType &&
@@ -352,58 +379,58 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
           !_isRecurringSchedule(item.scheduleType),
     );
     for (final rule in matched) {
-      updateRule(
-        rule.copyWith(status: 'archived', archivedByCompletion: true),
-      );
+      updateRule(rule.copyWith(status: 'archived', archivedByCompletion: true));
     }
-  }
+  });
 
   /// Restores reminders that were archived as a side effect of completing
   /// their source event. This keeps an event's completion toggle reversible
   /// without changing rules that are still disabled or paused.
-  void restoreArchivedRulesForTarget(String targetType, String targetId) {
-    final matched = state.where(
-      (item) =>
-          item.targetType == targetType &&
-          item.targetId == targetId &&
-          item.status == 'archived',
-    );
-    for (final rule in matched) {
-      updateRule(rule.copyWith(status: 'active'));
-    }
-  }
+  void restoreArchivedRulesForTarget(String targetType, String targetId) =>
+      repo.runGuardedWrite('restore', () {
+        final matched = state.where(
+          (item) =>
+              item.targetType == targetType &&
+              item.targetId == targetId &&
+              item.status == 'archived',
+        );
+        for (final rule in matched) {
+          updateRule(rule.copyWith(status: 'active'));
+        }
+      });
 
   /// Restores only rules archived by [archiveActiveRulesForCompletion].
-  void restoreCompletedRulesForTarget(String targetType, String targetId) {
-    final matched = state.where(
-      (item) =>
-          item.targetType == targetType &&
-          item.targetId == targetId &&
-          item.status == 'archived' &&
-          item.archivedByCompletion,
-    );
-    for (final rule in matched) {
-      updateRule(
-        rule.copyWith(status: 'active', archivedByCompletion: false),
-      );
-    }
-  }
+  void restoreCompletedRulesForTarget(String targetType, String targetId) =>
+      repo.runGuardedWrite('restore', () {
+        final matched = state.where(
+          (item) =>
+              item.targetType == targetType &&
+              item.targetId == targetId &&
+              item.status == 'archived' &&
+              item.archivedByCompletion,
+        );
+        for (final rule in matched) {
+          updateRule(
+            rule.copyWith(status: 'active', archivedByCompletion: false),
+          );
+        }
+      });
 
-  void pauseRules(Iterable<String> ids) {
+  void pauseRules(Iterable<String> ids) => repo.runGuardedWrite('update', () {
     final idSet = ids.toSet();
     if (idSet.isEmpty) return;
     for (final rule in state.where((item) => idSet.contains(item.id))) {
       updateRule(rule.copyWith(status: 'paused'));
     }
-  }
+  });
 
-  void disableRules(Iterable<String> ids) {
+  void disableRules(Iterable<String> ids) => repo.runGuardedWrite('update', () {
     final idSet = ids.toSet();
     if (idSet.isEmpty) return;
     for (final rule in state.where((item) => idSet.contains(item.id))) {
       updateRule(rule.copyWith(status: 'disabled'));
     }
-  }
+  });
 
   void disableRule(String id) {
     final index = state.indexWhere((item) => item.id == id);
@@ -412,60 +439,61 @@ class ReminderRuleNotifier extends Notifier<List<ReminderRule>> {
     updateRule(updated);
   }
 
-  void archiveRule(String id) {
+  void archiveRule(String id) => repo.runGuardedWrite('archive', () {
     final index = state.indexWhere((item) => item.id == id);
     if (index == -1) return;
     final updated = state[index].copyWith(status: 'archived');
     updateRule(updated);
-  }
+  });
 
   /// 真正删除一条提醒规则（非归档）。
   ///
   /// 如果规则关联了事件类型的目标 DiaryEntry，会向上级联删除该条目。
-  void deleteRule(String id) {
+  void deleteRule(String id) => repo.runGuardedWrite('delete', () {
     final rule = state.cast<ReminderRule?>().firstWhere(
       (r) => r?.id == id,
       orElse: () => null,
     );
     if (rule == null) return;
 
-    state = state.where((item) => item.id != id).toList();
-    Hive.box(DBService.reminderRuleBoxName).delete(id);
+    workspaceState = state.where((item) => item.id != id).toList();
+    repo.deleteReminder(id);
 
     // 向上级联：如果规则关联了 event 类型的 DiaryEntry，删除源条目
     _cascadeDeleteTargetEntry(rule);
-  }
+  });
 
-  void deleteRules(Iterable<String> ids) {
+  void deleteRules(Iterable<String> ids) => repo.runGuardedWrite('delete', () {
     final idSet = ids.toSet();
     if (idSet.isEmpty) return;
 
     final toDelete = state.where((item) => idSet.contains(item.id)).toList();
 
-    state = state.where((item) => !idSet.contains(item.id)).toList();
-    final box = Hive.box(DBService.reminderRuleBoxName);
+    workspaceState = state.where((item) => !idSet.contains(item.id)).toList();
     for (final id in idSet) {
-      box.delete(id);
+      repo.deleteReminder(id);
     }
 
     for (final rule in toDelete) {
       _cascadeDeleteTargetEntry(rule);
     }
-  }
+  });
 
   /// Removes a rule without touching its target item.
   ///
   /// Normal user deletion intentionally cascades to an event's source entry
   /// through [deleteRule]. Undo paths need the inverse operation instead: a
   /// reminder created by an edit should disappear while the event remains.
-  void removeRuleWithoutCascade(String id) {
-    if (!state.any((item) => item.id == id)) return;
-    state = state.where((item) => item.id != id).toList();
-    Hive.box(DBService.reminderRuleBoxName).delete(id);
-  }
+  void removeRuleWithoutCascade(String id) =>
+      repo.runGuardedWrite('delete', () {
+        if (!state.any((item) => item.id == id)) return;
+        workspaceState = state.where((item) => item.id != id).toList();
+        repo.deleteReminder(id);
+      });
 
   /// 如果 [rule] 有 event 类型的 targetId，且目标条目仍存在，则级联删除它。
   void _cascadeDeleteTargetEntry(ReminderRule rule) {
+    if (rule.isCustomReminder) return;
     if (rule.targetType != 'event' || rule.targetId == null) return;
 
     // 检查目标条目是否还存在（可能已被前序级联操作删除）

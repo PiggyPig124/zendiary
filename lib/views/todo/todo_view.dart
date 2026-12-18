@@ -147,14 +147,14 @@ class _TodoViewState extends ConsumerState<TodoView> {
                       ),
                     )
                   : ListView(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
                       children: [
                         ..._lifecycleSection('即将开放', upcoming, isSelecting),
                         ..._lifecycleSection('进行中', active, isSelecting),
                         ..._lifecycleSection('逾期', overdue, isSelecting),
                         if (done.isNotEmpty) ...[
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(8, 16, 8, 8),
+                            padding: const EdgeInsets.fromLTRB(8, 12, 8, 6),
                             child: InkWell(
                               borderRadius: BorderRadius.circular(6),
                               onTap: () => setState(
@@ -165,10 +165,8 @@ class _TodoViewState extends ConsumerState<TodoView> {
                                   Expanded(
                                     child: Text(
                                       '已完成 (${done.length})',
-                                      style: TextStyle(
-                                        fontSize: 12,
+                                      style: ZenTheme.headingSection.copyWith(
                                         color: ZenTheme.textCompleted,
-                                        fontWeight: FontWeight.w500,
                                       ),
                                     ),
                                   ),
@@ -203,10 +201,7 @@ class _TodoViewState extends ConsumerState<TodoView> {
                                     },
                                     child: Text(
                                       '清空',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: ZenTheme.textMuted,
-                                      ),
+                                      style: ZenTheme.labelSmall,
                                     ),
                                   ),
                                 ],
@@ -290,15 +285,8 @@ class _TodoViewState extends ConsumerState<TodoView> {
     if (tasks.isEmpty) return const [];
     return [
       Padding(
-        padding: const EdgeInsets.fromLTRB(8, 12, 8, 6),
-        child: Text(
-          '$title (${tasks.length})',
-          style: const TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: ZenTheme.interactiveBrown,
-          ),
-        ),
+        padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
+        child: Text('$title (${tasks.length})', style: ZenTheme.headingSection),
       ),
       ...tasks.map(
         (task) => _TodoTile(
@@ -485,14 +473,13 @@ class _PendingBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
-        color: ZenTheme.interactiveBrown,
+        color: ZenTheme.interactivePressed,
         borderRadius: BorderRadius.circular(10),
       ),
       child: Text(
         '$count',
-        style: const TextStyle(
+        style: ZenTheme.labelMedium.copyWith(
           fontSize: 11,
-          color: ZenTheme.backgroundCard,
           fontWeight: FontWeight.w600,
         ),
       ),
@@ -565,54 +552,44 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
       onLongPress: widget.onToggleSelected,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
-        margin: const EdgeInsets.only(bottom: 6),
+        margin: const EdgeInsets.only(bottom: 1),
         decoration: BoxDecoration(
           color: widget.isSelected || task.isCompleted
               ? ZenTheme.backgroundMuted
               : ZenTheme.backgroundCard,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: ZenTheme.borderCard),
+          border: Border(
+            bottom: BorderSide(
+              color: widget.isSelected
+                  ? ZenTheme.borderSage
+                  : ZenTheme.borderSubtle,
+            ),
+          ),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Row(
             children: [
               GestureDetector(
                 onTap: () => _showPriorityMenu(context),
                 child: Container(
-                  width: 4,
-                  height: 36,
-                  margin: const EdgeInsets.only(right: 10),
+                  width: 3,
+                  height: 24,
+                  margin: const EdgeInsets.only(right: 8),
                   decoration: BoxDecoration(
                     color: priorityColor,
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
               ),
-              SizedBox(
-                width: 20,
-                height: 20,
-                child: widget.isSelecting
-                    ? Checkbox(
-                        value: widget.isSelected,
-                        onChanged: (_) => widget.onToggleSelected(),
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        activeColor: ZenTheme.interactiveBrown,
-                      )
-                    : Checkbox(
-                        value: task.isCompleted,
-                        onChanged: (_) => ref
-                            .read(todoListProvider.notifier)
-                            .toggleTodo(task.id),
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        activeColor: ZenTheme.interactiveBrown,
-                      ),
+              _TodoCheckbox(
+                value: widget.isSelecting
+                    ? widget.isSelected
+                    : task.isCompleted,
+                onChanged: widget.isSelecting
+                    ? widget.onToggleSelected
+                    : () => ref
+                          .read(todoListProvider.notifier)
+                          .toggleTodo(task.id),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -652,7 +629,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
                                     : null,
                               ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 2),
                             Wrap(
                               spacing: 4,
                               runSpacing: 4,
@@ -668,7 +645,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
                                         vertical: 2,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: ZenTheme.surfaceWarm,
+                                        color: ZenTheme.transparent,
                                         borderRadius: BorderRadius.circular(4),
                                       ),
                                       child: Row(
@@ -726,37 +703,6 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
                                       ],
                                     ),
                                   ),
-                                if (task.estimatedMinutes != null)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: ZenTheme.statusTodoBg,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(
-                                          Icons.timelapse_outlined,
-                                          size: 10,
-                                          color: ZenTheme.statusUpcoming,
-                                        ),
-                                        const SizedBox(width: 3),
-                                        Text(
-                                          _estimateLabel(
-                                            task.estimatedMinutes!,
-                                          ),
-                                          style: const TextStyle(
-                                            fontSize: 10,
-                                            color: ZenTheme.statusUpcoming,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
                                 // 用户 tags
                                 ...task.tags.map(
                                   (tag) => Container(
@@ -765,7 +711,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
                                       vertical: 2,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: ZenTheme.statusUpcomingBg,
+                                      color: ZenTheme.transparent,
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
@@ -786,7 +732,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
                                       vertical: 2,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: ZenTheme.backgroundWarm,
+                                      color: ZenTheme.transparent,
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
@@ -1002,6 +948,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
       (r) =>
           r?.targetId == task.id &&
           r?.targetType == 'todo' &&
+          r?.isCustomReminder != true &&
           r?.note != '事项提醒' &&
           r?.scheduleType != 'once' &&
           r?.scheduleType != 'custom',
@@ -1085,13 +1032,6 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
     return value == 'general' ? '常规' : value;
   }
 
-  String _estimateLabel(int minutes) {
-    if (minutes < 60) return '约 $minutes 分钟';
-    final hours = minutes ~/ 60;
-    final remainder = minutes % 60;
-    return remainder == 0 ? '约 $hours 小时' : '约 $hours 小时 $remainder 分';
-  }
-
   String _deadlineLabel(DateTime deadline) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -1131,6 +1071,7 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
       (r) =>
           r?.targetId == task.id &&
           r?.targetType == 'todo' &&
+          r?.isCustomReminder != true &&
           r?.note != '事项提醒' &&
           r?.scheduleType != 'once' &&
           r?.scheduleType != 'custom',
@@ -1143,6 +1084,41 @@ class _TodoTileState extends ConsumerState<_TodoTile> {
       'monthly' => '每月',
       _ => '例行',
     };
+  }
+}
+
+/// Keeps the checkbox glyph compact while preserving a comfortable 40 px
+/// target for mouse, touch, and keyboard users.
+class _TodoCheckbox extends StatelessWidget {
+  final bool value;
+  final VoidCallback onChanged;
+
+  const _TodoCheckbox({required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: ZenTheme.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
+        onTap: onChanged,
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: Center(
+            child: Checkbox(
+              value: value,
+              onChanged: (_) => onChanged(),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(ZenTheme.radiusXs),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -1159,7 +1135,7 @@ class _PriorityDialogState extends State<_PriorityDialog> {
   late String _priority;
 
   static const _textStyle = TextStyle(
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     fontFamilyFallback: ZenTheme.fontFallback,
     letterSpacing: 0,
@@ -1240,7 +1216,7 @@ class _MultiTagDialogState extends State<_MultiTagDialog> {
   late TextEditingController _tagCtrl;
 
   static const _textStyle = TextStyle(
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     fontFamilyFallback: ZenTheme.fontFallback,
     letterSpacing: 0,
@@ -1655,9 +1631,9 @@ class _RoutineEditDialogState extends State<_RoutineEditDialog> {
             selected: {value},
             onSelectionChanged: (s) => onChanged(s.first),
             style: SegmentedButton.styleFrom(
-              foregroundColor: ZenTheme.interactiveBrown,
+              foregroundColor: ZenTheme.textBody,
               selectedForegroundColor: ZenTheme.contentOnAccent,
-              selectedBackgroundColor: ZenTheme.interactiveBrown,
+              selectedBackgroundColor: ZenTheme.accentMatcha,
             ),
           ),
         ),

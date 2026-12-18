@@ -10,6 +10,8 @@ import '../../models/unified_item.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/notebook_provider.dart';
 import '../../providers/reminder_rule_provider.dart';
+import '../../providers/task_collection_provider.dart';
+import '../../services/workbench_service.dart';
 import '../main_layout.dart';
 import '../timeline/timeline_shared.dart';
 import '../workspace/workspace_views.dart';
@@ -78,13 +80,14 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
           );
 
     return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
       backgroundColor: ZenTheme.backgroundCard,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       title: TextField(
         controller: _queryCtrl,
         focusNode: _focusNode,
         autofocus: true,
-        style: const TextStyle(fontSize: 16),
+        style: ZenTheme.bodyMain,
         decoration: InputDecoration(
           hintText: '搜索随笔、事件、待办、笔记...',
           hintStyle: TextStyle(color: ZenTheme.textCompleted, fontSize: 14),
@@ -198,10 +201,13 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
                   PopupMenuItem<T>(value: option.$1, child: Text(option.$2)),
             )
             .toList(),
-        child: Chip(
-          label: Text(label),
-          visualDensity: VisualDensity.compact,
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 40),
+          child: Chip(
+            label: Text(label),
+            visualDensity: VisualDensity.compact,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
         ),
       );
     }
@@ -352,47 +358,38 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
     final items = ref.read(unifiedItemsProvider);
     for (final item in items) {
       final extraText = switch (item.source) {
-        UnifiedItemSource.event || UnifiedItemSource.draft => entries
-            .cast<DiaryEntry?>()
-            .firstWhere(
-              (entry) => entry?.id == item.id,
-              orElse: () => null,
-            )
-            ?.content,
-        UnifiedItemSource.note =>
+        UnifiedItemSource.event || UnifiedItemSource.draft =>
           entries
               .cast<DiaryEntry?>()
-              .firstWhere(
-                (entry) => entry?.id == item.id && entry?.category == 'note',
-                orElse: () => null,
-              )
-              ?.content ??
-          notes
-              .cast<NotebookEntry?>()
-              .firstWhere(
-                (note) => note?.id == item.id,
-                orElse: () => null,
-              )
+              .firstWhere((entry) => entry?.id == item.id, orElse: () => null)
               ?.content,
-        UnifiedItemSource.todo => todos
-            .cast<TodoTask?>()
-            .firstWhere(
-              (todo) => todo?.id == item.id,
-              orElse: () => null,
-            )
-            ?.category,
-        UnifiedItemSource.reminder => rules
-            .cast<ReminderRule?>()
-            .firstWhere(
-              (rule) => rule?.id == item.id,
-              orElse: () => null,
-            )
-            ?.note,
+        UnifiedItemSource.note =>
+          entries
+                  .cast<DiaryEntry?>()
+                  .firstWhere(
+                    (entry) =>
+                        entry?.id == item.id && entry?.category == 'note',
+                    orElse: () => null,
+                  )
+                  ?.content ??
+              notes
+                  .cast<NotebookEntry?>()
+                  .firstWhere((note) => note?.id == item.id, orElse: () => null)
+                  ?.content,
+        UnifiedItemSource.todo =>
+          todos
+              .cast<TodoTask?>()
+              .firstWhere((todo) => todo?.id == item.id, orElse: () => null)
+              ?.searchableContext,
+        UnifiedItemSource.reminder =>
+          rules
+              .cast<ReminderRule?>()
+              .firstWhere((rule) => rule?.id == item.id, orElse: () => null)
+              ?.note,
       };
       addResult(
         item: item,
-        searchable:
-            '${item.title} ${extraText ?? ''} ${item.tags.join(' ')}',
+        searchable: '${item.title} ${extraText ?? ''} ${item.tags.join(' ')}',
         type: _typeForSource(item.source),
         icon: _iconForSource(item.source),
       );
@@ -443,9 +440,11 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
     // scheduled tomorrow but due today disappear from Today's search. Treat
     // any relevant date as a match while keeping navigation anchored on the
     // execution time when one exists.
-    final dates = [item.startAt, item.scheduledAt, item.deadline]
-        .whereType<DateTime>()
-        .toList();
+    final dates = [
+      item.startAt,
+      item.scheduledAt,
+      item.deadline,
+    ].whereType<DateTime>().toList();
     return switch (dateFilter) {
       _SearchDateFilter.all => true,
       _SearchDateFilter.today => dates.any(
@@ -454,8 +453,9 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
             date.month == now.month &&
             date.day == now.day,
       ),
-      _SearchDateFilter.upcoming =>
-        dates.any((date) => date.isAfter(_endOfToday(now))),
+      _SearchDateFilter.upcoming => dates.any(
+        (date) => date.isAfter(_endOfToday(now)),
+      ),
       _SearchDateFilter.overdue => item.isOverdue,
     };
   }
@@ -499,15 +499,27 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
 
   static void _navigateItem(WidgetRef ref, UnifiedItem item) {
     final targetDay = item.startAt ?? item.scheduledAt ?? item.deadline;
-    if (targetDay != null) {
+    if (targetDay != null && item.source != UnifiedItemSource.todo) {
       ref.read(selectedDayProvider.notifier).set(targetDay);
     }
     if (item.source == UnifiedItemSource.note) {
       ref.read(selectedNoteIdProvider.notifier).select(item.id);
     }
+    if (item.source == UnifiedItemSource.todo) {
+      final task = ref
+          .read(todoListProvider)
+          .where((todo) => todo.id == item.id)
+          .firstOrNull;
+      ref
+          .read(taskCollectionFilterProvider.notifier)
+          .select(
+            group: task == null ? null : WorkbenchService.groupKey(task),
+            state: 'all',
+          );
+    }
     final targetIndex = switch (item.source) {
       UnifiedItemSource.event => navIndexPlan,
-      UnifiedItemSource.todo => navIndexPlan,
+      UnifiedItemSource.todo => navIndexItems,
       UnifiedItemSource.reminder => navIndexPlan,
       UnifiedItemSource.note => navIndexNotes,
       UnifiedItemSource.draft => navIndexInbox,
@@ -560,14 +572,14 @@ class _ResultTile extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _highlightedText(result.title, query),
+                  _highlightedText(context, result.title, query),
                   if (result.subtitle.isNotEmpty) ...[
                     const SizedBox(height: 2),
                     Text(
                       result.subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: ZenTheme.textMuted),
+                      style: TextStyle(fontSize: 12, color: ZenTheme.textMuted),
                     ),
                   ],
                 ],
@@ -582,7 +594,7 @@ class _ResultTile extends StatelessWidget {
               child: Text(
                 result.type,
                 style: const TextStyle(
-                  fontSize: 10,
+                  fontSize: 12,
                   color: ZenTheme.interactiveBrown,
                 ),
               ),
@@ -593,7 +605,11 @@ class _ResultTile extends StatelessWidget {
     );
   }
 
-  static Widget _highlightedText(String text, String query) {
+  static Widget _highlightedText(
+    BuildContext context,
+    String text,
+    String query,
+  ) {
     final lower = text.toLowerCase();
     final index = lower.indexOf(query);
     if (index < 0) {
@@ -603,8 +619,9 @@ class _ResultTile extends StatelessWidget {
       );
     }
     return RichText(
+      textScaler: MediaQuery.textScalerOf(context),
       text: TextSpan(
-        style: const TextStyle(fontSize: 14, color: ZenTheme.textHeading),
+        style: ZenTheme.bodyMain.copyWith(color: ZenTheme.textHeading),
         children: [
           TextSpan(text: text.substring(0, index)),
           TextSpan(

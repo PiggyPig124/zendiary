@@ -4,15 +4,27 @@ import 'recurrence_service.dart';
 
 class TodayList {
   final List<TodoTask> actionable = [];
+  // Visible on Today for planning ahead, but still locked for execution.
+  final List<TodoTask> upcoming = [];
   final List<TodoTask> expired = [];
   final List<TodoTask> later = [];
   final List<TodoTask> pending = [];
   final List<TodoTask> completed = [];
-  int get outstandingCount => actionable.length + expired.length;
+  List<TodoTask> completedOn(DateTime day) => completed
+      .where(
+        (todo) =>
+            todo.completedAt != null &&
+            calendarDate(todo.completedAt!.toLocal()) == calendarDate(day),
+      )
+      .toList();
+  int get outstandingCount =>
+      actionable.length + upcoming.length + expired.length;
 }
 
 /// The daily list is a projection, never a schedule or a copy of yesterday.
 class TodayListService {
+  static const int previewDays = 7;
+
   static TodayList build({
     required Iterable<TodoTask> todos,
     required DateTime now,
@@ -22,6 +34,7 @@ class TodayListService {
     final recurring = <String, ReminderRule>{};
     for (final rule in rules) {
       if (rule.isActive &&
+          !rule.isCustomReminder &&
           rule.targetType == 'todo' &&
           rule.targetId != null &&
           const [
@@ -36,6 +49,10 @@ class TodayListService {
     final seen = <String>{};
     for (final todo in todos) {
       if (!seen.add(todo.id) || todo.isArchived) continue;
+      if (todo.isCompleted) {
+        result.completed.add(todo);
+        continue;
+      }
       final routine = recurring[todo.id];
       if (routine != null &&
           (routine.skipDates.any(
@@ -46,12 +63,26 @@ class TodayListService {
         result.later.add(todo);
         continue;
       }
-      if (todo.isCompleted) {
-        result.completed.add(todo);
-      } else if (todo.validationMessage != null) {
+      if (todo.validationMessage != null) {
         result.pending.add(todo);
       } else if (todo.opensAt != null && now.isBefore(todo.opensAt!)) {
-        result.later.add(todo);
+        final previewDate = calendarDate(
+          todo.opensAt!,
+        ).subtract(const Duration(days: previewDays));
+        final attention = todo.attentionConfirmed ? todo.attentionDate : null;
+        // Keep explicitly chosen attention days for ordinary/preparation
+        // tasks. Timed tasks have no attention-day control in their editor.
+        final visibleFrom =
+            attention != null &&
+                (todo.taskKind != TaskKind.timed ||
+                    attention.isBefore(previewDate))
+            ? attention
+            : previewDate;
+        if (calendarDate(now).isBefore(visibleFrom)) {
+          result.later.add(todo);
+        } else {
+          result.upcoming.add(todo);
+        }
       } else if (todo.deadline != null && !now.isBefore(todo.deadline!)) {
         result.expired.add(todo);
       } else if (todo.taskKind != TaskKind.timed &&
@@ -64,6 +95,7 @@ class TodayListService {
     }
     for (final list in [
       result.actionable,
+      result.upcoming,
       result.expired,
       result.later,
       result.pending,
@@ -98,7 +130,12 @@ class TodayListService {
     }
     final parts = <String>[];
     if (todo.opensAt != null) {
-      parts.add(now.isBefore(todo.opensAt!) ? '尚未开放' : '已开放');
+      if (now.isBefore(todo.opensAt!)) {
+        parts.add('尚未开放');
+        parts.add('${_dateTimeLabel(todo.opensAt!, now)} 开放');
+      } else {
+        parts.add('已开放');
+      }
     } else if (todo.attentionDate != null) {
       final date = todo.attentionDate!;
       parts.add(
@@ -110,6 +147,7 @@ class TodayListService {
       parts.add('持续待办');
     }
     if (todo.deadline != null) {
+      parts.add('${_dateTimeLabel(todo.deadline!, now)} 截止');
       if (!now.isBefore(todo.deadline!)) {
         parts.add('已截止，待处理');
       } else {
@@ -130,5 +168,23 @@ class TodayListService {
       }
     }
     return parts.join(' · ');
+  }
+
+  /// Collapsing the board must not hide work due within the next week.
+  static bool isDueSoon(TodoTask todo, DateTime now) {
+    final due = todo.deadline;
+    return !todo.isCompleted &&
+        due != null &&
+        due.isAfter(now) &&
+        !calendarDate(
+          due,
+        ).isAfter(calendarDate(now).add(const Duration(days: previewDays)));
+  }
+
+  static String _dateTimeLabel(DateTime value, DateTime now) {
+    final date = value.year == now.year
+        ? '${value.month}/${value.day}'
+        : '${value.year}/${value.month}/${value.day}';
+    return '$date ${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
   }
 }

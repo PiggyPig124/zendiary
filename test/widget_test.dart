@@ -121,6 +121,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.text('日期、重复与标签（可选）'), findsOneWidget);
+    expect(find.text('每N天'), findsNothing);
+    await tester.tap(find.text('日期、重复与标签（可选）'));
+    await tester.pumpAndSettle();
     expect(find.text('每N天'), findsOneWidget);
     expect(find.text('每月'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -1301,7 +1305,7 @@ void main() {
 
       expect(scheduled, isTrue);
       expect(fake.scheduled, hasLength(1));
-      expect(fake.scheduledBodies.single, contains('15 分钟'));
+      expect(fake.scheduledBodies.single, '这是你稍后再提醒的事项');
       final delta = fake.scheduledTimes.single.difference(before);
       expect(delta, greaterThan(const Duration(minutes: 14)));
       expect(delta, lessThan(const Duration(minutes: 16)));
@@ -1366,7 +1370,7 @@ void main() {
 
       expect(first, 1);
       expect(second, 0);
-      expect(fake.shownBodies, ['15 分钟后再次提醒']);
+      expect(fake.shownBodies, ['这是你稍后再提醒的事项']);
       expect(fake.shownPayloads.single, payload);
     } finally {
       SystemNotificationService.debugSetPortableWindows(false);
@@ -1434,7 +1438,7 @@ void main() {
 
     expect(first, 1);
     expect(second, 0);
-    expect(fake.shownBodies, ['10 分钟后开始']);
+    expect(fake.shownBodies, ['开始时间：9月2日 10:15']);
   });
 
   test('portable fallback distinguishes a todo deadline reminder', () async {
@@ -1468,6 +1472,150 @@ void main() {
     expect(shown, 1);
     expect(fake.shownBodies, ['作业将在 30 分钟后截止']);
   });
+
+  test('portable fallback announces when a timed todo opens', () async {
+    SharedPreferences.setMockInitialValues({});
+    final fake = _FakeNotificationAdapter();
+    SystemNotificationService.debugUseSchedulingAdapter(fake);
+    SystemNotificationService.debugSetPortableWindows(true);
+    final opening = DateTime(2026, 9, 18, 21);
+    final todo = TodoTask(
+      id: 'portable-opening-todo',
+      title: '完成 Quiz 1',
+      createdAt: DateTime(2026, 9, 1),
+      opensAt: opening,
+      deadline: DateTime(2026, 9, 20, 21),
+    );
+    final rule = ReminderRule(
+      id: 'portable-opening-rule',
+      title: todo.title,
+      targetType: 'todo',
+      targetId: todo.id,
+      anchorTime: opening,
+      advanceMinutes: const [0],
+      note: '开放提醒',
+    );
+
+    final shown = await SystemNotificationService.runPortableRuntimeFallback(
+      rules: [rule],
+      todos: [todo],
+      events: const [],
+      now: opening,
+    );
+
+    expect(shown, 1);
+    expect(fake.shownBodies, ['现在开放，可以开始完成']);
+  });
+
+  test(
+    'portable fallback recovers a missed opening only once before its deadline',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final fake = _FakeNotificationAdapter();
+      SystemNotificationService.debugUseSchedulingAdapter(fake);
+      SystemNotificationService.debugSetPortableWindows(true);
+      try {
+        final opening = DateTime(2026, 9, 18, 21);
+        final todo = TodoTask(
+          id: 'portable-missed-opening-todo',
+          title: '补做 Quiz 2',
+          createdAt: DateTime(2026, 9, 1),
+          opensAt: opening,
+          deadline: opening.add(const Duration(days: 2)),
+        );
+        final rule = ReminderRule(
+          id: 'portable-missed-opening-rule',
+          title: todo.title,
+          targetType: 'todo',
+          targetId: todo.id,
+          anchorTime: opening,
+          advanceMinutes: const [0],
+          note: '开放提醒',
+        );
+
+        final first =
+            await SystemNotificationService.runPortableRuntimeFallback(
+              rules: [rule],
+              todos: [todo],
+              events: const [],
+              now: opening.add(const Duration(hours: 23)),
+            );
+        final second =
+            await SystemNotificationService.runPortableRuntimeFallback(
+              rules: [rule],
+              todos: [todo],
+              events: const [],
+              now: opening.add(const Duration(hours: 23, minutes: 1)),
+            );
+
+        expect(first, 1);
+        expect(second, 0);
+        expect(fake.shownBodies, ['开放时间：9月18日 21:00']);
+      } finally {
+        SystemNotificationService.debugSetPortableWindows(false);
+      }
+    },
+  );
+
+  test(
+    'portable fallback does not replay an expired or completed opening',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final fake = _FakeNotificationAdapter();
+      SystemNotificationService.debugUseSchedulingAdapter(fake);
+      SystemNotificationService.debugSetPortableWindows(true);
+      try {
+        final expiredOpening = DateTime(2026, 9, 18, 21);
+        final expiredTodo = TodoTask(
+          id: 'portable-expired-opening-todo',
+          title: '已过截止的 Quiz',
+          createdAt: DateTime(2026, 9, 1),
+          opensAt: expiredOpening,
+          deadline: expiredOpening.add(const Duration(hours: 2)),
+        );
+        final expiredRule = ReminderRule(
+          id: 'portable-expired-opening-rule',
+          title: expiredTodo.title,
+          targetType: 'todo',
+          targetId: expiredTodo.id,
+          anchorTime: expiredOpening,
+          advanceMinutes: const [0],
+          note: '开放提醒',
+        );
+        final completedOpening = DateTime(2026, 9, 18, 21);
+        final completedTodo = TodoTask(
+          id: 'portable-completed-opening-todo',
+          title: '已完成的 Quiz',
+          createdAt: DateTime(2026, 9, 1),
+          opensAt: completedOpening,
+          deadline: completedOpening.add(const Duration(days: 2)),
+          isCompleted: true,
+        );
+        final completedRule = ReminderRule(
+          id: 'portable-completed-opening-rule',
+          title: completedTodo.title,
+          targetType: 'todo',
+          targetId: completedTodo.id,
+          anchorTime: completedOpening,
+          advanceMinutes: const [0],
+          note: '开放提醒',
+        );
+
+        final shown =
+            await SystemNotificationService.runPortableRuntimeFallback(
+              rules: [expiredRule, completedRule],
+              todos: [expiredTodo, completedTodo],
+              events: const [],
+              now: expiredOpening.add(const Duration(hours: 3)),
+            );
+
+        expect(shown, 0);
+        expect(fake.shownBodies, isEmpty);
+      } finally {
+        SystemNotificationService.debugSetPortableWindows(false);
+      }
+    },
+  );
 
   test(
     'portable execution reminder follows the todo plan after rescheduling',
@@ -3468,7 +3616,7 @@ void main() {
     expect(day31.events.first.isCompleted, isFalse);
   });
 
-  test('Punctual completion only affects the specific projection day', () {
+  test('Punctual completion stays visible only on its projection day', () {
     final anchorDay = DateTime(2026, 7, 1, 9, 0); // 周三
 
     final events = [
@@ -3498,14 +3646,15 @@ void main() {
       ),
     ];
 
-    // 7月8日：已完成，不显示
+    // 7月8日：已完成，仍作为当天记录保留并显示完成状态
     final jul8 = buildTimelineDaySummary(
       day: DateTime(2026, 7, 8),
       events: events,
       todos: const [],
       rules: rules,
     );
-    expect(jul8.events, isEmpty);
+    expect(jul8.events, hasLength(1));
+    expect(jul8.events.single.isCompleted, isTrue);
 
     // 7月15日：新的未完成实例，应显示
     final jul15 = buildTimelineDaySummary(

@@ -1,3 +1,6 @@
+import 'task_context.dart';
+export 'task_context.dart';
+
 enum TaskKind {
   ordinary('普通待办'),
   timed('限时任务 / Quiz'),
@@ -19,7 +22,29 @@ class TodoTask {
   final String id;
   final String title;
   final DateTime createdAt;
-  bool isCompleted;
+  bool _isCompleted;
+
+  /// Whether the task is currently complete.
+  ///
+  /// Completion timestamps are intentionally assigned only when a task
+  /// transitions from open to complete.  The constructor and JSON loader
+  /// initialize the private fields directly so legacy completed rows without
+  /// a timestamp are not retroactively stamped with the current time.
+  bool get isCompleted => _isCompleted;
+
+  set isCompleted(bool value) {
+    if (_isCompleted == value) return;
+    _isCompleted = value;
+    _completedAt = value ? DateTime.now() : null;
+  }
+
+  DateTime? _completedAt;
+
+  /// The moment this task was completed, when known.
+  ///
+  /// Older backups only stored [isCompleted], so a completed legacy task may
+  /// legitimately have no timestamp.
+  DateTime? get completedAt => _completedAt;
   final List<String> subNotes;
   String priority;
   String category;
@@ -40,12 +65,29 @@ class TodoTask {
   List<String> tags;
   bool monthVisibility;
   final bool isArchived;
+  final TaskContext context;
+
+  String get courseCode => context.course.isNotEmpty
+      ? context.course
+      : TaskContext.courseFrom(title, tags);
+
+  String get searchableContext => [
+    category,
+    ...subNotes,
+    courseCode,
+    context.progress,
+    context.nextStep,
+    context.sourceNote,
+    context.sourceUrl,
+    ...context.resources,
+  ].join(' ');
 
   TodoTask({
     required this.id,
     required this.title,
     required this.createdAt,
-    this.isCompleted = false,
+    bool isCompleted = false,
+    DateTime? completedAt,
     this.subNotes = const [],
     this.priority = 'B',
     this.category = 'general',
@@ -61,7 +103,10 @@ class TodoTask {
     this.tags = const [],
     this.monthVisibility = true,
     this.isArchived = false,
-  }) : attentionDate = attentionDate == null
+    this.context = const TaskContext(),
+  }) : _isCompleted = isCompleted,
+       _completedAt = isCompleted ? completedAt : null,
+       attentionDate = attentionDate == null
            ? null
            : calendarDate(attentionDate),
        estimatedMinutes = _normalizeEstimatedMinutes(estimatedMinutes);
@@ -125,6 +170,7 @@ class TodoTask {
     'title': title,
     'createdAt': createdAt.toIso8601String(),
     'isCompleted': isCompleted,
+    'completedAt': completedAt?.toIso8601String(),
     'subNotes': subNotes,
     'priority': _normalizePriority(priority),
     'category': _normalizeCategory(category),
@@ -142,6 +188,7 @@ class TodoTask {
     'tags': tags,
     'monthVisibility': monthVisibility,
     'isArchived': isArchived,
+    'context': context.toJson(),
   };
 
   /// 是否设置了提醒时间（可直接用于时间线展示）。
@@ -157,6 +204,7 @@ class TodoTask {
       title: json['title']?.toString() ?? json['todo']?.toString() ?? '',
       createdAt: createdAt,
       isCompleted: json['isCompleted'] == true,
+      completedAt: _tryParseDate(json['completedAt']),
       subNotes: _stringList(json['subNotes']),
       priority: priority,
       category: _normalizeCategory(json['category']),
@@ -177,6 +225,13 @@ class TodoTask {
       tags: _stringList(json['tags']),
       monthVisibility: json['monthVisibility'] != false,
       isArchived: json['isArchived'] == true,
+      context: json['context'] is Map
+          ? TaskContext.fromJson(json['context'] as Map)
+          : TaskContext.fromLegacy(
+              json['title']?.toString() ?? '',
+              _stringList(json['subNotes']),
+              _stringList(json['tags']),
+            ),
     );
   }
 
@@ -184,6 +239,8 @@ class TodoTask {
     String? title,
     DateTime? createdAt,
     bool? isCompleted,
+    DateTime? completedAt,
+    bool clearCompletedAt = false,
     List<String>? subNotes,
     String? priority,
     String? category,
@@ -205,12 +262,21 @@ class TodoTask {
     List<String>? tags,
     bool? monthVisibility,
     bool? isArchived,
+    TaskContext? context,
   }) {
+    final nextIsCompleted = isCompleted ?? this.isCompleted;
+    final nextCompletedAt = clearCompletedAt
+        ? null
+        : completedAt ??
+              (isCompleted != null && isCompleted != this.isCompleted
+                  ? (nextIsCompleted ? DateTime.now() : null)
+                  : this.completedAt);
     return TodoTask(
       id: id,
       title: title ?? this.title,
       createdAt: createdAt ?? this.createdAt,
-      isCompleted: isCompleted ?? this.isCompleted,
+      isCompleted: nextIsCompleted,
+      completedAt: nextCompletedAt,
       subNotes: subNotes ?? this.subNotes,
       priority: priority ?? this.priority,
       category: category ?? this.category,
@@ -232,6 +298,7 @@ class TodoTask {
       tags: tags ?? this.tags,
       monthVisibility: monthVisibility ?? this.monthVisibility,
       isArchived: isArchived ?? this.isArchived,
+      context: context ?? this.context,
     );
   }
 

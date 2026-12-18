@@ -9,6 +9,15 @@ import 'reminder_rule_provider.dart';
 final notificationHealthProvider = FutureProvider<NotificationHealth>((ref) {
   ref.watch(reminderRuleProvider);
   ref.watch(todoListProvider);
-  ref.watch(allEntriesProvider);
+  ref.watch(timelineEntriesProvider);
   return SystemNotificationService.health();
+});
+
+final snoozePreviewProvider = FutureProvider<List<ReminderPreview>>((ref) {
+  return SystemNotificationService.pendingSnoozes(
+    rules: ref.watch(reminderRuleProvider),
+    todos: ref.watch(todoListProvider),
+    events: ref.watch(timelineEntriesProvider),
+    now: ref.watch(currentTimeProvider),
+  );
 });

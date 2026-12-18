@@ -13,14 +13,22 @@ class PageHeader extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          height: 48,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 52),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(28, 0, 20, 0),
+            padding: const EdgeInsets.fromLTRB(24, 8, 20, 8),
             child: Row(
               children: [
-                Text(title, style: ZenTheme.headingPage),
-                if (trailing != null) ...[const Spacer(), trailing!],
+                Expanded(child: Text(title, style: ZenTheme.headingPage)),
+                if (trailing != null) ...[
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: trailing!,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

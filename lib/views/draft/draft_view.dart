@@ -30,6 +30,7 @@ class DraftViewState extends ConsumerState<DraftView> {
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final Set<String> _selectedIds = {};
+  bool _isSubmitting = false;
 
   void focusInput() {
     draftInputFocusNode.requestFocus();
@@ -39,54 +40,117 @@ class DraftViewState extends ConsumerState<DraftView> {
   void dispose() {
     _controller.dispose();
     _scrollController.dispose();
-    draftInputFocusNode.dispose();
+    // This node is shared by the global capture shortcut and the current
+    // capture field. It belongs to the app lifetime, so disposing the page
+    // must not leave the next capture opening with a disposed node.
     super.dispose();
   }
 
   Future<void> _submitEntry() async {
+    if (_isSubmitting) return;
     final text = _controller.text.trim();
     if (text.isEmpty) return;
-    _controller.clear();
+    final existingEntryIds = ref
+        .read(allEntriesProvider)
+        .map((entry) => entry.id)
+        .toSet();
+
+    setState(() => _isSubmitting = true);
     final messenger = ScaffoldMessenger.of(context);
+    messenger.removeCurrentSnackBar();
     messenger.showSnackBar(
-      const SnackBar(
-        content: Text('已保存到随笔，正在尝试 AI 整理...'),
-        duration: Duration(seconds: 2),
-      ),
+      const SnackBar(content: Text('正在保存…'), duration: Duration(seconds: 2)),
     );
 
-    final result = await ref.read(allEntriesProvider.notifier).addEntry(text);
-    if (!mounted) return;
+    try {
+      final result = await ref.read(allEntriesProvider.notifier).addEntry(text);
+      if (!mounted) return;
 
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(_messageForOutcome(result.outcome)),
-        duration: const Duration(seconds: 2),
-      ),
-    );
+      // Keep anything the student started typing while the save was running.
+      // Clearing only an unchanged field prevents a slow AI request from
+      // deleting a second capture entered immediately afterwards.
+      if (_controller.text.trim() == text) {
+        _controller.clear();
+      }
+      setState(() => _isSubmitting = false);
 
-    if (result.reminderConfirmation != null) {
-      await _showReminderConfirmation(result.reminderConfirmation!);
-    } else if (result.pendingActionPreview != null) {
-      await _showPendingActionPreview(result.pendingActionPreview!);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(_messageForOutcome(result.outcome)),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+
+      if (result.reminderConfirmation != null) {
+        await _showReminderConfirmation(result.reminderConfirmation!);
+      } else if (result.pendingActionPreview != null) {
+        await _showPendingActionPreview(result.pendingActionPreview!);
+      }
+    } catch (_) {
+      // Initial persistence and later organization can fail independently. The
+      // provider has already exposed the new entry by the time later work
+      // starts, so check the state before asking the student to retry.
+      if (!mounted) return;
+      final persisted = ref
+          .read(allEntriesProvider)
+          .any(
+            (entry) =>
+                !existingEntryIds.contains(entry.id) && entry.content == text,
+          );
+      final currentText = _controller.text.trim();
+      final inputChanged = currentText.isNotEmpty && currentText != text;
+      if (!persisted && (currentText.isEmpty || inputChanged)) {
+        // Both thoughts must outlive the transient error message. Keep the
+        // failed capture alongside any newer input instead of offering a
+        // short-lived recovery action that could overwrite the newer text.
+        final retainedText = inputChanged
+            ? '$text\n\n${_controller.text}'
+            : text;
+        _controller.value = TextEditingValue(
+          text: retainedText,
+          selection: TextSelection.collapsed(offset: retainedText.length),
+        );
+      }
+      setState(() => _isSubmitting = false);
+      messenger.hideCurrentSnackBar();
+      if (persisted) {
+        if (!inputChanged && currentText == text) {
+          _controller.clear();
+        }
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('原文已保存，整理还没完成，已留在随笔'),
+            duration: Duration(seconds: 3),
+          ),
+        );
+      } else {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              inputChanged ? '原内容未保存，已和新输入一起保留在输入框里' : '这条内容还没有保存，仍在输入框里，请稍后重试',
+            ),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
     }
   }
 
   String _messageForOutcome(DiaryAddOutcome outcome) {
     return switch (outcome) {
       DiaryAddOutcome.savedOnly => '已保存到随笔',
-      DiaryAddOutcome.aiDisabled => '已保存到随笔，AI 未启用',
-      DiaryAddOutcome.aiNotConfigured => '已保存到随笔，AI 配置不完整',
-      DiaryAddOutcome.aiFailed => '已保存到随笔，AI 暂时不可用',
-      DiaryAddOutcome.localUpdated => '已用本地规则整理',
-      DiaryAddOutcome.localTodoCreated => '已用本地规则整理到待办',
-      DiaryAddOutcome.aiUpdated => '已保存，AI 已完成整理',
-      DiaryAddOutcome.todoCreated => '已保存，AI 已生成待办',
-      DiaryAddOutcome.noteCreated => '已保存，AI 已归档到笔记',
-      DiaryAddOutcome.reminderNeedsConfirmation => 'AI 已生成提醒候选，请确认',
-      DiaryAddOutcome.localReminderNeedsConfirmation => '已识别提醒候选，请确认',
-      DiaryAddOutcome.pendingActionNeedsConfirmation => 'AI 已生成操作预览，请确认',
+      DiaryAddOutcome.aiDisabled => '已保存到随笔，先保留原文',
+      DiaryAddOutcome.aiNotConfigured => '已保存到随笔，先保留原文（整理功能未设置）',
+      DiaryAddOutcome.aiFailed => '已保存到随笔，整理暂时不可用',
+      DiaryAddOutcome.localUpdated => '已整理',
+      DiaryAddOutcome.localTodoCreated => '已整理到待办',
+      DiaryAddOutcome.aiUpdated => '已整理',
+      DiaryAddOutcome.todoCreated => '已整理到待办',
+      DiaryAddOutcome.noteCreated => '已整理到笔记',
+      DiaryAddOutcome.reminderNeedsConfirmation => '识别到提醒，请确认',
+      DiaryAddOutcome.localReminderNeedsConfirmation => '识别到提醒，请确认',
+      DiaryAddOutcome.pendingActionNeedsConfirmation => '有一项操作待确认',
     };
   }
 
@@ -357,7 +421,7 @@ class DraftViewState extends ConsumerState<DraftView> {
                 )
               : ListView.separated(
                   controller: _scrollController,
-                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
                   itemCount: drafts.length,
                   separatorBuilder: (_, _) => const SizedBox(height: 1),
                   itemBuilder: (context, i) => _DraftCard(
@@ -443,7 +507,7 @@ class DraftViewState extends ConsumerState<DraftView> {
           ),
         ],
       ),
-      padding: const EdgeInsets.fromLTRB(20, 12, 16, 12),
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
@@ -466,7 +530,7 @@ class DraftViewState extends ConsumerState<DraftView> {
                 maxLines: null,
                 minLines: 1,
                 keyboardType: TextInputType.multiline,
-                style: const TextStyle(fontSize: 15, height: 1.6),
+                style: ZenTheme.bodyMain,
                 decoration: InputDecoration(
                   hintText: '随便写点什么... 时间、任务、灵感都可以',
                   hintStyle: TextStyle(
@@ -481,7 +545,10 @@ class DraftViewState extends ConsumerState<DraftView> {
             ),
           ),
           const SizedBox(width: 8),
-          _SendButton(onTap: _submitEntry),
+          _SendButton(
+            onTap: _isSubmitting ? null : _submitEntry,
+            busy: _isSubmitting,
+          ),
         ],
       ),
     );
@@ -568,15 +635,14 @@ class _DraftCard extends ConsumerWidget {
       onTap: isSelecting ? onToggleSelected : null,
       onLongPress: onToggleSelected,
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14),
+        padding: const EdgeInsets.symmetric(vertical: 10),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (isSelecting) ...[
-              Checkbox(
+              _DraftSelectionCheckbox(
                 value: isSelected,
-                onChanged: (_) => onToggleSelected(),
-                activeColor: ZenTheme.interactiveBrown,
+                onChanged: onToggleSelected,
               ),
               const SizedBox(width: 6),
             ],
@@ -584,27 +650,14 @@ class _DraftCard extends ConsumerWidget {
               width: 44,
               child: Column(
                 children: [
-                  Text(
-                    timeStr,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: ZenTheme.textMuted,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  Text(
-                    dateStr,
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: ZenTheme.textCompleted,
-                    ),
-                  ),
+                  Text(timeStr, style: ZenTheme.labelMedium),
+                  Text(dateStr, style: ZenTheme.labelSmall),
                 ],
               ),
             ),
             Container(
               width: 1.5,
-              height: 48,
+              height: 36,
               color: ZenTheme.borderButton,
               margin: const EdgeInsets.symmetric(horizontal: 12),
             ),
@@ -615,9 +668,11 @@ class _DraftCard extends ConsumerWidget {
                   Text(
                     entry.content,
                     style: const TextStyle(
-                      fontSize: 15,
-                      height: 1.6,
+                      fontSize: 14,
+                      height: 1.45,
                       color: ZenTheme.textHeading,
+                      fontFamily: ZenTheme.appFontFamily,
+                      fontFamilyFallback: ZenTheme.fontFallback,
                     ),
                   ),
                   if (entry.aiSummary != null) ...[
@@ -773,26 +828,75 @@ class _DraftCard extends ConsumerWidget {
   }
 }
 
-class _SendButton extends StatelessWidget {
-  final VoidCallback onTap;
+class _DraftSelectionCheckbox extends StatelessWidget {
+  final bool value;
+  final VoidCallback onChanged;
 
-  const _SendButton({required this.onTap});
+  const _DraftSelectionCheckbox({required this.value, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: ZenTheme.accentMatcha,
-          borderRadius: BorderRadius.circular(10),
+    return Material(
+      color: ZenTheme.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
+        onTap: onChanged,
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: Center(
+            child: Checkbox(
+              value: value,
+              onChanged: (_) => onChanged(),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
         ),
-        child: const Icon(
-          Icons.arrow_upward_rounded,
-          color: ZenTheme.backgroundCard,
-          size: 18,
+      ),
+    );
+  }
+}
+
+class _SendButton extends StatelessWidget {
+  final VoidCallback? onTap;
+  final bool busy;
+
+  const _SendButton({required this.onTap, this.busy = false});
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onTap != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: busy ? '正在保存' : '保存随笔',
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          width: 36,
+          height: 36,
+          decoration: BoxDecoration(
+            color: enabled
+                ? ZenTheme.accentMatcha
+                : ZenTheme.accentMatcha.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: busy
+              ? const Padding(
+                  padding: EdgeInsets.all(10),
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      ZenTheme.backgroundCard,
+                    ),
+                  ),
+                )
+              : const Icon(
+                  Icons.arrow_upward_rounded,
+                  color: ZenTheme.backgroundCard,
+                  size: 18,
+                ),
         ),
       ),
     );

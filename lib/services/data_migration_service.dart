@@ -14,6 +14,8 @@ class DataMigrationService {
       'data_migration_v4_restored_event_durations';
   static const _todoDeadlineIndependenceKey =
       'data_migration_v5_independent_todo_deadline_reminders';
+  static const _todoOpeningReminderKey =
+      'data_migration_v6_todo_opening_reminders';
 
   static Future<void> migrateIfNeeded() async {
     // Per-record marker also covers legacy backups imported after upgrade.
@@ -43,6 +45,10 @@ class DataMigrationService {
     if (settings.get(_todoDeadlineIndependenceKey) != true) {
       await _restoreTodoDeadlineRules();
       await settings.put(_todoDeadlineIndependenceKey, true);
+    }
+    if (settings.get(_todoOpeningReminderKey) != true) {
+      await _restoreTodoOpeningRules();
+      await settings.put(_todoOpeningReminderKey, true);
     }
   }
 
@@ -150,6 +156,38 @@ class DataMigrationService {
     }
   }
 
+  static Future<void> _restoreTodoOpeningRules() async {
+    final todoBox = Hive.box(DBService.todoBoxName);
+    final ruleBox = Hive.box(DBService.reminderRuleBoxName);
+    final existingOpeningTargets = <String>{};
+    for (final value in ruleBox.values) {
+      if (value is! Map || value['targetType'] != 'todo') continue;
+      if (value['note']?.toString() != '开放提醒') continue;
+      final targetId = value['targetId']?.toString();
+      if (targetId != null) existingOpeningTargets.add(targetId);
+    }
+
+    for (final value in todoBox.values) {
+      if (value is! Map) continue;
+      final todo = TodoTask.fromJson(value);
+      if (todo.opensAt == null || existingOpeningTargets.contains(todo.id)) {
+        continue;
+      }
+      final rule = ReminderRule(
+        id: 'todo-opening-${todo.id}',
+        title: todo.title,
+        targetType: 'todo',
+        targetId: todo.id,
+        category: todo.category,
+        scheduleType: 'once',
+        anchorTime: todo.opensAt,
+        advanceMinutes: const [0],
+        note: '开放提醒',
+      );
+      await ruleBox.put(rule.id, rule.toJson());
+    }
+  }
+
   static bool _looksLikeDeadlineRule(
     Map<dynamic, dynamic> value,
     TodoTask? todo,
@@ -157,7 +195,9 @@ class DataMigrationService {
     final note = value['note']?.toString() ?? '';
     // Execution and recurring routine reminders must not satisfy the
     // deadline check simply because they target the same todo.
-    if (note == '事项提醒' || note == 'AI 例行提醒') return false;
+    if (note == '事项提醒' || note == '开放提醒' || note == 'AI 例行提醒') {
+      return false;
+    }
     if (note.contains('截止') || note.contains('deadline')) return true;
     if (value['id']?.toString().startsWith('todo-deadline-') == true) {
       return true;

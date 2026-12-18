@@ -4,7 +4,11 @@ const int navIndexToday = 0;
 const int navIndexPlan = 1;
 const int navIndexInbox = 2;
 const int navIndexNotes = 3;
-const int navIndexSettings = 4;
+const int navIndexChat = 4;
+const int navIndexReminders = 5;
+const int navIndexSettings = 6;
+const int navIndexItems = 7;
+const int navIndexHistory = 8;
 
 final navIndexProvider = NotifierProvider<NavIndexNotifier, int>(
   NavIndexNotifier.new,
@@ -30,9 +34,18 @@ class SelectedNoteIdNotifier extends Notifier<String?> {
 }
 
 class NavIndexNotifier extends Notifier<int> {
+  final List<int> _history = [];
   @override
   int build() => navIndexToday;
 
-  void setIndex(int index) =>
-      state = index.clamp(navIndexToday, navIndexSettings).toInt();
+  void setIndex(int index) {
+    final next = index.clamp(navIndexToday, navIndexHistory).toInt();
+    if (next == state) return;
+    _history.add(state);
+    if (_history.length > 30) _history.removeAt(0);
+    state = next;
+  }
+
+  void back() =>
+      state = _history.isEmpty ? navIndexToday : _history.removeLast();
 }

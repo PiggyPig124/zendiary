@@ -9,6 +9,32 @@ import '../../providers/reminder_rule_provider.dart';
 
 // ── 共享工具 ──
 
+/// Exact source interval, including day offsets when it crosses midnight.
+/// An absent end remains explicitly unknown rather than an estimated duration.
+String timelineIntervalLabel(DateTime start, DateTime? end, {DateTime? day}) {
+  final base = (day ?? start).toLocal();
+  final baseDate = DateTime.utc(base.year, base.month, base.day);
+  String label(DateTime value) {
+    final local = value.toLocal();
+    final offset = DateTime.utc(
+      local.year,
+      local.month,
+      local.day,
+    ).difference(baseDate).inDays;
+    final clock = DateFormat('HH:mm').format(local);
+    return switch (offset) {
+      0 => clock,
+      1 => '次日 $clock',
+      -1 => '前日 $clock',
+      _ => '${DateFormat('M月d日').format(local)} $clock',
+    };
+  }
+
+  return end == null
+      ? '${label(start)} · 结束时间未设'
+      : '${label(start)}–${label(end)}';
+}
+
 /// 返回指定日期所在周的周一（weekday=1 为周一）。
 DateTime startOfWeek(DateTime date) {
   return DateTime(date.year, date.month, date.day - (date.weekday - 1));
@@ -53,6 +79,27 @@ final TextStyle timelineDialogControlStyle = ZenTheme.textStyle(
   fontSize: 13,
   fontWeight: FontWeight.w400,
 );
+
+/// Keeps the course/code prefix legible without competing with the title.
+/// The returned span preserves the original plain text for accessibility and
+/// text finders while applying a quieter style to a leading `[code]` token.
+TextSpan timelineTitleSpan(String title, TextStyle style) {
+  final match = RegExp(r'^(\[[^\]]+\])(\s*)').firstMatch(title);
+  if (match == null) return TextSpan(text: title, style: style);
+
+  final prefixStyle = style.copyWith(
+    color: ZenTheme.textMuted,
+    fontWeight: FontWeight.w400,
+  );
+  return TextSpan(
+    style: style,
+    children: [
+      TextSpan(text: match.group(1), style: prefixStyle),
+      if (match.group(2)?.isNotEmpty == true) TextSpan(text: match.group(2)),
+      TextSpan(text: title.substring(match.end)),
+    ],
+  );
+}
 
 // ── 表单数据类 ──
 
@@ -288,14 +335,8 @@ class AdvanceChip extends StatelessWidget {
       selected: selected,
       onSelected: (_) => onTap(minutes),
       selectedColor: ZenTheme.interactiveBrown,
-      labelStyle: TextStyle(
-                color: selected
-                    ? ZenTheme.contentOnAccent
-                    : ZenTheme.interactiveBrown,
-        fontSize: timelineDialogControlStyle.fontSize,
-        fontWeight: timelineDialogControlStyle.fontWeight,
-        fontFamilyFallback: ZenTheme.fontFallback,
-        letterSpacing: 0,
+      labelStyle: timelineDialogControlStyle.copyWith(
+        color: selected ? ZenTheme.contentOnAccent : ZenTheme.interactiveBrown,
       ),
       side: const BorderSide(color: ZenTheme.borderButton),
       showCheckmark: false,
@@ -504,13 +545,8 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
 
   Widget _buildReminderEditor() {
     if (!widget.reminderEditable) {
-      return Container(
+      return Padding(
         padding: const EdgeInsets.all(ZenTheme.cardPadding),
-        decoration: BoxDecoration(
-          color: ZenTheme.backgroundMuted,
-          borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
-          border: Border.all(color: ZenTheme.borderCard),
-        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -532,13 +568,8 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
         ),
       );
     }
-    return Container(
+    return Padding(
       padding: const EdgeInsets.all(ZenTheme.cardPadding),
-      decoration: BoxDecoration(
-        color: ZenTheme.backgroundMuted,
-        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
-        border: Border.all(color: ZenTheme.borderCard),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -634,7 +665,7 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
                                   });
                                 },
                                 selectedColor: ZenTheme.interactiveBrown,
-                                labelStyle: TextStyle(
+                                labelStyle: timelineDialogControlStyle.copyWith(
                                   color: _byDay.contains(day.$1)
                                       ? ZenTheme.contentOnAccent
                                       : ZenTheme.interactiveBrown,
@@ -716,11 +747,8 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  const Expanded(
-                    child: Text(
-                      '号（31 号在短月按月底）',
-                      style: TextStyle(fontSize: 12, color: ZenTheme.textMuted),
-                    ),
+                  Expanded(
+                    child: Text('号（31 号在短月按月底）', style: ZenTheme.labelSmall),
                   ),
                 ],
               ),
@@ -777,7 +805,7 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
               ),
             ],
             const SizedBox(height: 12),
-            const Text('提前提醒', style: timelineDialogLabelStyle),
+            const Text('提醒时间（可多选）', style: timelineDialogLabelStyle),
             const SizedBox(height: 6),
             Wrap(
               spacing: 8,
@@ -807,6 +835,13 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
                   selected: _advanceMinutes.contains(60),
                   onTap: _toggleAdvance,
                 ),
+                for (final minutes in _customAdvanceValues())
+                  AdvanceChip(
+                    label: '$minutes 分钟',
+                    minutes: minutes,
+                    selected: true,
+                    onTap: _toggleAdvance,
+                  ),
               ],
             ),
             const SizedBox(height: 10),
@@ -841,10 +876,14 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
   String _reminderSummary() {
     if (!_reminderEnabled) return '关闭后不会触发提醒，也不会被时间线兜底提醒';
     final advances = _normalizedAdvances();
-    final advanceText = advances
-        .map((minutes) => minutes == 0 ? '到点' : '提前 $minutes 分钟')
-        .join('、');
+    final advanceText = advances.map(_reminderPointLabel).join('、');
     return '$advanceText · ${_scheduleLabel(_scheduleType)} · ${_disturbanceLabel(_disturbanceLevel)}';
+  }
+
+  String _reminderPointLabel(int minutes) {
+    final trigger = _eventTime.subtract(Duration(minutes: minutes));
+    final clock = DateFormat('HH:mm').format(trigger);
+    return minutes == 0 ? '$clock（到点）' : '$clock（提前 $minutes 分钟）';
   }
 
   void _toggleAdvance(int minutes) {
@@ -869,6 +908,14 @@ class _TimelineEventDialogState extends State<TimelineEventDialog> {
     final values = _advanceMinutes.where((minutes) => minutes >= 0).toSet();
     if (values.isEmpty) values.add(0);
     return values.toList()..sort((a, b) => b.compareTo(a));
+  }
+
+  List<int> _customAdvanceValues() {
+    const presets = {0, 5, 15, 60};
+    return _advanceMinutes
+        .where((minutes) => minutes >= 0 && !presets.contains(minutes))
+        .toList()
+      ..sort((a, b) => b.compareTo(a));
   }
 
   String _scheduleLabel(String value) {

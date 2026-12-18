@@ -20,7 +20,14 @@ void main() {
     });
 
     test('weekly plan keeps a deliberately scheduled low-priority todo', () {
-      final weekStart = DateTime(2026, 9, 7);
+      // Keep this fixture in a future week: a past scheduled task also
+      // surfaces on Today, which is covered by the missed-plan tests.
+      final today = DateTime.now();
+      final weekStart = DateTime(
+        today.year,
+        today.month,
+        today.day,
+      ).add(Duration(days: 8 - today.weekday));
       final lowPriority = TodoTask(
         id: 'scheduled-c-todo',
         title: '整理下载文件',
@@ -366,7 +373,7 @@ void main() {
     });
 
     test(
-      'offline capture parser asks before creating an explicit reminder',
+      'offline capture parser directly enables an explicit timed reminder',
       () {
         final intent = AIService.parseLocalIntent(
           '明天 8 点提醒我复习',
@@ -376,7 +383,31 @@ void main() {
         expect(intent?.category, 'event');
         expect(intent?.eventTime, DateTime(2026, 9, 5, 8));
         expect(intent?.reminder.enabled, isTrue);
-        expect(intent?.requiresReminderConfirmation, isTrue);
+        expect(intent?.requiresReminderConfirmation, isFalse);
+      },
+    );
+
+    test(
+      'explicit reminder command overrides a cautious model confirmation',
+      () {
+        final intent = AIService.normalizeStudentIntent(
+          AiParsedIntent(
+            category: 'event',
+            eventTime: DateTime(2026, 9, 7, 11, 20),
+            aiSummary: '收拾东西',
+            disturbanceLevel: 'strong',
+            reminder: const AiReminderCandidate(
+              enabled: true,
+              advanceMinutes: [0],
+              requiresConfirmation: true,
+            ),
+          ),
+          sourceText: '11:20提醒我收拾东西',
+          now: DateTime(2026, 9, 7, 11, 10),
+        );
+
+        expect(intent.reminder.requiresConfirmation, isFalse);
+        expect(intent.requiresReminderConfirmation, isFalse);
       },
     );
 
@@ -479,8 +510,69 @@ void main() {
         expect(intent.aiSummary, '上课');
         expect(intent.reminder.enabled, isTrue);
         expect(intent.reminder.advanceMinutes, [15]);
+        expect(intent.requiresReminderConfirmation, isFalse);
       },
     );
+
+    test('absolute reminder clock is converted to event lead minutes', () {
+      final intent = AIService.parseLocalIntent(
+        '时间线: 9月9号下午7点-9点 hall welcoming party，6:50提醒我',
+        DateTime(2026, 9, 7, 12),
+      );
+
+      expect(intent, isNotNull);
+      expect(intent!.category, 'event');
+      expect(intent.eventTime, DateTime(2026, 9, 9, 19));
+      expect(intent.durationMinutes, 120);
+      expect(intent.aiSummary, 'hall welcoming party');
+      expect(intent.reminder.enabled, isTrue);
+      expect(intent.reminder.advanceMinutes, [10]);
+      expect(intent.requiresReminderConfirmation, isFalse);
+    });
+
+    test('short event title wins over a generated schedule paragraph', () {
+      final event = DiaryEntry(
+        id: 'cantonese-class',
+        content: '广东话班',
+        timestamp: DateTime(2026, 9, 10, 12),
+        category: 'event',
+        eventTime: DateTime(2026, 9, 10, 12),
+        aiSummary: '每周四 12:00–13:45；2026-09-10 至 11-12；国庆假期停课；共 9 节课堂与实习安排',
+      );
+
+      expect(eventDisplayTitle(event), '广东话班');
+    });
+
+    test('absolute and relative reminder points can coexist', () {
+      final intent = AIService.normalizeStudentIntent(
+        AiParsedIntent(
+          category: 'event',
+          eventTime: DateTime(2026, 9, 9, 19),
+          reminder: const AiReminderCandidate(
+            enabled: true,
+            advanceMinutes: [0],
+          ),
+        ),
+        sourceText: '9月9日19:00参加活动，18:50提醒我，并提前30分钟提醒',
+        now: DateTime(2026, 9, 7, 12),
+      );
+
+      expect(intent.reminder.advanceMinutes, [30, 10]);
+    });
+
+    test('multiple absolute reminder clocks are all preserved', () {
+      final intent = AIService.normalizeStudentIntent(
+        AiParsedIntent(
+          category: 'event',
+          eventTime: DateTime(2026, 9, 9, 19),
+          reminder: const AiReminderCandidate(enabled: true),
+        ),
+        sourceText: '9月9日19:00参加活动，18:30和18:50分别提醒我',
+        now: DateTime(2026, 9, 7, 12),
+      );
+
+      expect(intent.reminder.advanceMinutes, [30, 10]);
+    });
 
     test(
       'offline capture parser turns recurring study phrases into a rule',
@@ -850,7 +942,7 @@ void main() {
         estimatedMinutes: 90,
         deadline: DateTime(2026, 9, 2, 16),
       );
-      expect(todoScheduleDeadlineWarning(todo), '预计完成会晚于截止');
+      expect(todoScheduleDeadlineWarning(todo), '计划时段超过截止');
       expect(
         todoScheduleDeadlineWarning(todo.copyWith(estimatedMinutes: 60)),
         isNull,
@@ -1264,6 +1356,33 @@ void main() {
     );
 
     expect(unifiedEventItem(event).title, '学习小组 · 图书馆');
+  });
+
+  test('ordinary captured event displays its cleaned summary', () {
+    final event = DiaryEntry(
+      id: 'captured-reminder-event',
+      content: '11：20提醒我收拾东西',
+      timestamp: DateTime(2026, 9, 7, 10),
+      category: 'event',
+      eventTime: DateTime(2026, 9, 7, 11, 20),
+      aiSummary: '收拾东西',
+    );
+
+    expect(eventDisplayTitle(event), '收拾东西');
+    expect(unifiedEventItem(event).title, '收拾东西');
+  });
+
+  test('legacy event title drops capture prefix and orphan date suffix', () {
+    final event = DiaryEntry(
+      id: 'legacy-hall-event',
+      content: '时间线 9月9号下午7点-9点 hall welcoming party，6:50提醒我',
+      timestamp: DateTime(2026, 9, 7),
+      category: 'event',
+      eventTime: DateTime(2026, 9, 9, 19),
+      aiSummary: '时间线 号 hall welcoming party',
+    );
+
+    expect(eventDisplayTitle(event), 'hall welcoming party');
   });
 
   test(

@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import '../../services/isolated_shared_preferences_store.dart';
+import '../../services/sync_models.dart';
 
 class DBService {
   // v2 content boxes intentionally start empty. Legacy boxes are not opened
@@ -63,6 +64,7 @@ class DBService {
     await Hive.openBox(todoBoxName);
     await Hive.openBox(noteBoxName);
     await Hive.openBox(reminderRuleBoxName);
+    await Hive.openBox(syncStateBoxName);
   }
 
   static Future<Directory> resolveDataDirectory() async {
@@ -90,5 +92,24 @@ class DBService {
   static Future<void> resetDataDirectoryPath() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(dataDirectoryPreferenceKey);
+  }
+
+  /// Flushes the active boxes before an explicit Windows tray exit. Hiding a
+  /// window keeps the process and boxes alive; this path is only used when the
+  /// user chose “退出”, so closing here cannot interrupt normal tray use.
+  static Future<void> flushAndClose() async {
+    for (final name in [
+      settingsBoxName,
+      diaryBoxName,
+      todoBoxName,
+      noteBoxName,
+      reminderRuleBoxName,
+      syncStateBoxName,
+    ]) {
+      final box = Hive.isBoxOpen(name) ? Hive.box(name) : null;
+      if (box == null) continue;
+      await box.flush();
+    }
+    await Hive.close();
   }
 }

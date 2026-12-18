@@ -15,12 +15,12 @@ class PendingReminderRecord {
 /// Pending confirmations are deliberately separate from the event itself:
 /// closing the app does not lose the original capture or the user's choice.
 class PendingConfirmationService {
-  static const _key = 'pending_reminder_confirmation_v2';
+  static const String storageKey = 'pending_reminder_confirmation_v2';
 
   /// Loads all pending reminders. Older builds stored a single map; accepting
   /// that shape here makes the queue upgrade without losing the old card.
   static List<PendingReminderRecord> loadAll() {
-    final raw = Hive.box(DBService.settingsBoxName).get(_key);
+    final raw = Hive.box(DBService.settingsBoxName).get(storageKey);
     if (raw is List) {
       return raw.map(_fromRaw).whereType<PendingReminderRecord>().toList();
     }
@@ -49,29 +49,32 @@ class PendingConfirmationService {
     }
     await Hive.box(
       DBService.settingsBoxName,
-    ).put(_key, pending.map(_toRaw).toList());
+    ).put(storageKey, pending.map(_toRaw).toList());
   }
 
   /// Clears one entry, or the whole queue when [entryId] is omitted.
   static void clear([String? entryId]) {
     final box = Hive.box(DBService.settingsBoxName);
     if (entryId == null) {
-      box.delete(_key);
+      box.delete(storageKey);
       return;
     }
     final remaining = loadAll()
         .where((item) => item.entry.id != entryId)
         .toList();
     if (remaining.isEmpty) {
-      box.delete(_key);
+      box.delete(storageKey);
     } else {
-      box.put(_key, remaining.map(_toRaw).toList());
+      box.put(storageKey, remaining.map(_toRaw).toList());
     }
   }
 
   static Future<void> clearAll() async {
-    await Hive.box(DBService.settingsBoxName).delete(_key);
+    await Hive.box(DBService.settingsBoxName).delete(storageKey);
   }
+
+  static int pendingCount() =>
+      Hive.isBoxOpen(DBService.settingsBoxName) ? loadAll().length : 0;
 
   static Map<String, dynamic> _toRaw(PendingReminderRecord record) => {
     'entry': record.entry.toJson(),

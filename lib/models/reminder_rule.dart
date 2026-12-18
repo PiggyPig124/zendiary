@@ -30,6 +30,7 @@ class ReminderRule {
   final List<RecurrenceOverride> overrides; // 逐次覆盖列表
   final bool generatedByAi;
   final bool requiresConfirmation;
+
   /// True only when completion temporarily archived an otherwise active rule.
   /// This lets undo restore the rule without resurrecting a reminder the
   /// student had already paused or disabled by choice.
@@ -72,6 +73,11 @@ class ReminderRule {
        updatedAt = updatedAt ?? DateTime.now();
 
   bool get isActive => status == 'active';
+
+  /// An extra reminder has its own time; it never changes the source item's
+  /// schedule, recurrence, or deadline. Kept in the existing persisted note
+  /// field so older backups remain readable.
+  bool get isCustomReminder => note == '自定义提醒';
   bool get isStrong => disturbanceLevel == 'strong';
 
   static DateTime? _tryParseDate(dynamic value) {
@@ -337,8 +343,7 @@ class ReminderRule {
       status: status ?? this.status,
       generatedByAi: generatedByAi ?? this.generatedByAi,
       requiresConfirmation: requiresConfirmation ?? this.requiresConfirmation,
-      archivedByCompletion:
-          archivedByCompletion ?? this.archivedByCompletion,
+      archivedByCompletion: archivedByCompletion ?? this.archivedByCompletion,
       createdAt: createdAt,
       updatedAt: DateTime.now(),
       note: clearNote ? null : note ?? this.note,

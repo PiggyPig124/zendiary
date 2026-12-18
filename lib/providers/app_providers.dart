@@ -8,6 +8,9 @@ import 'package:uuid/uuid.dart';
 import '../core/database/db_service.dart';
 import '../models/ai_parsed_intent.dart';
 import '../models/diary_entry.dart';
+import '../models/change_record.dart';
+import '../services/workspace_repository.dart';
+import '../services/change_log_service.dart';
 import '../models/notebook_entry.dart';
 import '../models/pending_action_preview.dart';
 import '../models/reminder_rule.dart';
@@ -22,6 +25,7 @@ import '../services/runtime_reminder_service.dart';
 import '../services/unified_item_service.dart';
 import '../services/pending_confirmation_service.dart';
 import '../services/pending_action_service.dart';
+import '../services/local_data_service.dart';
 
 final allEntriesProvider = NotifierProvider<DiaryNotifier, List<DiaryEntry>>(
   DiaryNotifier.new,
@@ -46,6 +50,72 @@ final timelineEntriesProvider = Provider<List<DiaryEntry>>((ref) {
 final todoListProvider = NotifierProvider<TodoListNotifier, List<TodoTask>>(
   TodoListNotifier.new,
 );
+
+/// Rebuilds badges and the Today hand-off whenever either durable Inbox queue
+/// changes. The queue itself remains owned by the existing Hive services; this
+/// notifier is only a small UI invalidation bridge so an IndexedStack page does
+/// not have to be recreated to discover a new confirmation.
+final pendingInboxRevisionProvider =
+    NotifierProvider<PendingInboxRevisionNotifier, int>(
+      PendingInboxRevisionNotifier.new,
+    );
+
+final pendingInboxCountProvider = Provider<int>((ref) {
+  ref.watch(pendingInboxRevisionProvider);
+  return PendingConfirmationService.pendingCount() +
+      PendingActionService.pendingCount();
+});
+
+final autoBackupRevisionProvider =
+    NotifierProvider<AutoBackupRevisionNotifier, int>(
+      AutoBackupRevisionNotifier.new,
+    );
+
+final autoBackupStatusProvider = Provider<AutoBackupStatus>((ref) {
+  ref.watch(autoBackupRevisionProvider);
+  return LocalDataService.readAutoBackupStatus();
+});
+
+class PendingInboxRevisionNotifier extends Notifier<int> {
+  StreamSubscription? _subscription;
+
+  @override
+  int build() {
+    if (!Hive.isBoxOpen(DBService.settingsBoxName)) return 0;
+    final box = Hive.box(DBService.settingsBoxName);
+    _subscription = box.watch().listen((event) {
+      if (event.key == PendingConfirmationService.storageKey ||
+          event.key == PendingActionService.storageKey) {
+        state++;
+      }
+    });
+    ref.onDispose(() => _subscription?.cancel());
+    return 0;
+  }
+
+  /// Useful after a backup import, where several writes may be coalesced by
+  /// Hive and the UI should still re-read both queues immediately.
+  void refresh() => state++;
+}
+
+class AutoBackupRevisionNotifier extends Notifier<int> {
+  StreamSubscription? _subscription;
+
+  @override
+  int build() {
+    if (!Hive.isBoxOpen(DBService.settingsBoxName)) return 0;
+    final box = Hive.box(DBService.settingsBoxName);
+    _subscription = box.watch().listen((event) {
+      if (event.key == LocalDataService.autoBackupAttemptDayKey ||
+          event.key == LocalDataService.autoBackupLastSuccessKey ||
+          event.key == LocalDataService.autoBackupLastErrorKey) {
+        state++;
+      }
+    });
+    ref.onDispose(() => _subscription?.cancel());
+    return 0;
+  }
+}
 
 final unifiedItemsProvider = Provider<List<UnifiedItem>>((ref) {
   return buildUnifiedItems(
@@ -80,6 +150,7 @@ class AiReminderConfirmation {
 
 class DiaryAddResult {
   final DiaryAddOutcome outcome;
+  final String? failureReason;
   final AiReminderConfirmation? reminderConfirmation;
   final PendingActionPreview? pendingActionPreview;
   final String? entryId;
@@ -92,6 +163,7 @@ class DiaryAddResult {
 
   const DiaryAddResult(
     this.outcome, {
+    this.failureReason,
     this.reminderConfirmation,
     this.pendingActionPreview,
     this.entryId,
@@ -201,10 +273,14 @@ class LowLoadStatusNotifier extends Notifier<LowLoadStatus?> {
   }
 }
 
-class DiaryNotifier extends Notifier<List<DiaryEntry>> {
+class DiaryNotifier extends Notifier<List<DiaryEntry>>
+    with WorkspaceListState<DiaryEntry> {
   @override
-  List<DiaryEntry> build() {
-    final box = Hive.box(DBService.diaryBoxName);
+  String recordId(DiaryEntry row) => row.id;
+
+  @override
+  List<DiaryEntry> readStoredRows() {
+    final box = repo.diaryBox;
     final entries = <DiaryEntry>[];
     for (final value in box.values) {
       if (value is Map) {
@@ -223,8 +299,11 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
       category: 'draft',
     );
 
-    state = [entry, ...state];
-    _save(entry);
+    // Capture is the safety net for all later parsing. Do not publish a
+    // successful capture until the original text has actually been written;
+    // the input view can then retain it if the local write fails.
+    await repo.putDiary(entry);
+    workspaceState = [entry, ...state];
 
     final settings = AIService.loadSettings();
     debugPrint(
@@ -250,18 +329,18 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
       }
     } else {
       debugPrint('[addEntry] → 调用 AI 分类');
-      parsedIntent = await AIService.parseDiaryIntent(content, now);
+      String? failureReason;
+      parsedIntent = await AIService.parseDiaryIntent(
+        content,
+        now,
+        onFailure: (reason) => failureReason = reason,
+      );
       if (parsedIntent == null) {
-        final fallback = AIService.parseLocalIntent(content, now);
-        if (fallback != null) {
-          parsedIntent = fallback;
-          usedLocalParser = true;
-          debugPrint('[addEntry] → AI 无结果，改用本地规则整理');
-        }
-      }
-      if (parsedIntent == null) {
-        debugPrint('[addEntry] ❌ AI 与本地规则均无结果，返回 aiFailed');
-        return DiaryAddResult(DiaryAddOutcome.aiFailed, entryId: entry.id);
+        return DiaryAddResult(
+          DiaryAddOutcome.aiFailed,
+          entryId: entry.id,
+          failureReason: failureReason ?? '模型没有返回可用的整理结果',
+        );
       }
     }
     final intent = parsedIntent;
@@ -290,14 +369,12 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
       );
     }
 
+    final source = usedLocalParser || !settings.enabled
+        ? ChangeSource.manual
+        : ChangeSource.appAi;
     final updated = AIService.normalizeCapturedEntry(
       AIService.applyAIIntent(entry, intent),
     );
-    _replaceEntry(updated);
-    debugPrint(
-      '[addEntry] 条目已更新: category=${updated.category}, eventTime=${updated.eventTime}',
-    );
-
     if (updated.category == 'note') {
       final title =
           (updated.aiSummary?.trim().isNotEmpty == true
@@ -309,9 +386,13 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
         content: updated.content,
         tags: updated.tags,
       );
-      ref.read(notebookListProvider.notifier).addNote(note);
-      state = state.where((item) => item.id != updated.id).toList();
-      Hive.box(DBService.diaryBoxName).delete(updated.id);
+      // Keep the durable notebook copy if removing its source draft fails.
+      await repo.runInActionScope(
+        source,
+        () => ref.read(notebookListProvider.notifier).addNotePersisted(note),
+      );
+      await repo.deleteDiary(updated.id);
+      workspaceState = state.where((item) => item.id != updated.id).toList();
       return DiaryAddResult(
         DiaryAddOutcome.noteCreated,
         noteId: note.id,
@@ -319,86 +400,101 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
       );
     }
 
-    if (updated.category == 'event' && updated.eventTime != null) {
-      // 事件→提醒规则：为 AI 分类的事件自动创建提醒规则
-      // 注意：不再自动创建关联 TodoTask（用户输入一句话不应变出三个实体）
-      if (intent.requiresReminderConfirmation) {
-        final outcome = usedLocalParser
-            ? DiaryAddOutcome.localReminderNeedsConfirmation
-            : DiaryAddOutcome.reminderNeedsConfirmation;
-        debugPrint('[addEntry] → 返回 $outcome');
-        await PendingConfirmationService.save(entry: updated, intent: intent);
-        return DiaryAddResult(
-          outcome,
-          reminderConfirmation: AiReminderConfirmation(
-            entry: updated,
-            intent: intent,
-          ),
-          entryId: entry.id,
-        );
-      }
-      _syncAiEventReminderRule(updated, intent: intent);
-      debugPrint('[addEntry] 提醒规则已同步');
-    }
+    return repo.runInActionScope(source, () async {
+      _replaceEntry(updated);
+      debugPrint(
+        '[addEntry] 条目已更新: category=${updated.category}, eventTime=${updated.eventTime}',
+      );
 
-    var createdTodo = false;
-    final createdTodos = <TodoTask>[];
-    final todoTitles = AIService.todoTitlesForIntent(intent, content);
-    if (updated.category == 'todo' && todoTitles.isNotEmpty) {
-      final todoNotifier = ref.read(todoListProvider.notifier);
-      for (var index = 0; index < todoTitles.length; index++) {
-        final title = todoTitles[index];
-        if (title.isNotEmpty) {
-          final todo = todoNotifier.addTodo(
-            title,
-            sourceEntryId: entry.id,
-            category: intent.tags.isEmpty ? 'general' : intent.tags.first,
-            priority: _priorityForImportance(intent.importance),
-            scheduledAt: staggerCapturedTodoSchedule(intent.scheduledAt, index),
-            taskKind: intent.taskKind,
-            attentionDate: intent.attentionDate,
-            opensAt: intent.todoOpensAt,
-            attentionConfirmed: intent.taskKind != TaskKind.preparation,
-            deadline: intent.todoDeadline,
-            tags: intent.tags,
+      if (updated.category == 'event' && updated.eventTime != null) {
+        // 事件→提醒规则：为 AI 分类的事件自动创建提醒规则
+        // 注意：不再自动创建关联 TodoTask（用户输入一句话不应变出三个实体）
+        if (intent.requiresReminderConfirmation) {
+          final outcome = usedLocalParser
+              ? DiaryAddOutcome.localReminderNeedsConfirmation
+              : DiaryAddOutcome.reminderNeedsConfirmation;
+          debugPrint('[addEntry] → 返回 $outcome');
+          await PendingConfirmationService.save(entry: updated, intent: intent);
+          return DiaryAddResult(
+            outcome,
+            reminderConfirmation: AiReminderConfirmation(
+              entry: updated,
+              intent: intent,
+            ),
+            entryId: entry.id,
           );
-          createdTodos.add(todo);
-          createdTodo = true;
+        }
+        _syncAiEventReminderRule(updated, intent: intent);
+        debugPrint('[addEntry] 提醒规则已同步');
+      }
+
+      var createdTodo = false;
+      final createdTodos = <TodoTask>[];
+      final todoTitles = AIService.todoTitlesForIntent(intent, content);
+      if (updated.category == 'todo' && todoTitles.isNotEmpty) {
+        final todoNotifier = ref.read(todoListProvider.notifier);
+        for (var index = 0; index < todoTitles.length; index++) {
+          final title = todoTitles[index];
+          if (title.isNotEmpty) {
+            final todo = todoNotifier.addTodo(
+              title,
+              sourceEntryId: entry.id,
+              category: intent.tags.isEmpty ? 'general' : intent.tags.first,
+              priority: _priorityForImportance(intent.importance),
+              scheduledAt: staggerCapturedTodoSchedule(
+                intent.scheduledAt,
+                index,
+              ),
+              taskKind: intent.taskKind,
+              attentionDate: intent.attentionDate,
+              opensAt: intent.todoOpensAt,
+              attentionConfirmed: intent.taskKind != TaskKind.preparation,
+              deadline: intent.todoDeadline,
+              tags: intent.tags,
+            );
+            createdTodos.add(todo);
+            createdTodo = true;
+          }
         }
       }
-    }
 
-    // AI 识别出的待办也可能带有重复/执行提醒。让高干扰、重复或多次
-    // 提醒先进入收件箱确认；低干扰的一次性执行提醒可以直接同步。
-    // 截止提醒由 addTodo() 的 deadline 规则独立负责，避免生成两个相同提醒。
-    if (createdTodos.isNotEmpty && intent.reminder.enabled) {
-      if (intent.requiresReminderConfirmation) {
-        await PendingConfirmationService.save(entry: updated, intent: intent);
-        return DiaryAddResult(
-          usedLocalParser
-              ? DiaryAddOutcome.localReminderNeedsConfirmation
-              : DiaryAddOutcome.todoCreated,
-          reminderConfirmation: AiReminderConfirmation(
-            entry: updated,
+      // AI 识别出的待办也可能带有重复/执行提醒。时间明确的用户指令
+      // 直接生效；只有缺少真实触发时间或存在歧义时才进入收件箱确认。
+      // 截止提醒由 addTodo() 的 deadline 规则独立负责，避免生成两个相同提醒。
+      if (createdTodos.isNotEmpty && intent.reminder.enabled) {
+        if (intent.requiresReminderConfirmation) {
+          await PendingConfirmationService.save(entry: updated, intent: intent);
+          return DiaryAddResult(
+            usedLocalParser
+                ? DiaryAddOutcome.localReminderNeedsConfirmation
+                : DiaryAddOutcome.todoCreated,
+            reminderConfirmation: AiReminderConfirmation(
+              entry: updated,
+              intent: intent,
+            ),
+            entryId: entry.id,
+          );
+        }
+        for (final todo in createdTodos) {
+          _syncAiTodoReminderRule(
+            todo,
             intent: intent,
-          ),
-          entryId: entry.id,
-        );
+            now: now,
+            explicitReminderAt: intent.reminderAt,
+          );
+        }
       }
-      for (final todo in createdTodos) {
-        _syncAiTodoReminderRule(todo, intent: intent, now: now);
-      }
-    }
 
-    final outcome = createdTodo
-        ? (usedLocalParser
-              ? DiaryAddOutcome.localTodoCreated
-              : DiaryAddOutcome.todoCreated)
-        : (usedLocalParser
-              ? DiaryAddOutcome.localUpdated
-              : DiaryAddOutcome.aiUpdated);
-    debugPrint('[addEntry] → 返回 $outcome');
-    return DiaryAddResult(outcome, entryId: entry.id);
+      final outcome = createdTodo
+          ? (usedLocalParser
+                ? DiaryAddOutcome.localTodoCreated
+                : DiaryAddOutcome.todoCreated)
+          : (usedLocalParser
+                ? DiaryAddOutcome.localUpdated
+                : DiaryAddOutcome.aiUpdated);
+      debugPrint('[addEntry] → 返回 $outcome');
+      return DiaryAddResult(outcome, entryId: entry.id);
+    });
   }
 
   DiaryEntry? addEvent(
@@ -406,7 +502,7 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
     DateTime eventTime, {
     String? location,
     int? durationMinutes,
-  }) {
+  }) => repo.runGuardedWrite('create', () {
     final trimmedContent = content.trim();
     if (trimmedContent.isEmpty) return null;
     final trimmedLocation = location?.trim();
@@ -421,14 +517,14 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
           ? null
           : trimmedLocation,
     );
-    state = [entry, ...state];
+    workspaceState = [entry, ...state];
     _save(entry);
     return entry;
-  }
+  });
 
-  void deleteEntry(String id) {
-    state = state.where((e) => e.id != id).toList();
-    Hive.box(DBService.diaryBoxName).delete(id);
+  void deleteEntry(String id) => repo.runGuardedWrite('delete', () {
+    workspaceState = state.where((e) => e.id != id).toList();
+    repo.deleteDiary(id);
 
     // 向下级联：删除以该条目为源的待办
     final todos = ref.read(todoListProvider);
@@ -441,34 +537,32 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
     for (final rule in rules.where((r) => r.targetId == id)) {
       ref.read(reminderRuleProvider.notifier).deleteRule(rule.id);
     }
-  }
+  });
 
-  void deleteEntries(Iterable<String> ids) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    state = state.where((e) => !idSet.contains(e.id)).toList();
-    final box = Hive.box(DBService.diaryBoxName);
-    for (final id in idSet) {
-      box.delete(id);
-    }
+  void deleteEntries(Iterable<String> ids) =>
+      repo.runGuardedWrite('delete', () {
+        final idSet = ids.toSet();
+        if (idSet.isEmpty) return;
+        workspaceState = state.where((e) => !idSet.contains(e.id)).toList();
+        repo.deleteDiaries(idSet);
 
-    // 向下级联：批量删除关联的待办和提醒规则
-    final todoNotifier = ref.read(todoListProvider.notifier);
-    final todos = ref.read(todoListProvider);
-    for (final todo in todos.where(
-      (t) => t.sourceEntryId != null && idSet.contains(t.sourceEntryId!),
-    )) {
-      todoNotifier.deleteTodo(todo.id);
-    }
+        // 向下级联：批量删除关联的待办和提醒规则
+        final todoNotifier = ref.read(todoListProvider.notifier);
+        final todos = ref.read(todoListProvider);
+        for (final todo in todos.where(
+          (t) => t.sourceEntryId != null && idSet.contains(t.sourceEntryId!),
+        )) {
+          todoNotifier.deleteTodo(todo.id);
+        }
 
-    final ruleNotifier = ref.read(reminderRuleProvider.notifier);
-    final rules = ref.read(reminderRuleProvider);
-    for (final rule in rules.where(
-      (r) => r.targetId != null && idSet.contains(r.targetId!),
-    )) {
-      ruleNotifier.deleteRule(rule.id);
-    }
-  }
+        final ruleNotifier = ref.read(reminderRuleProvider.notifier);
+        final rules = ref.read(reminderRuleProvider);
+        for (final rule in rules.where(
+          (r) => r.targetId != null && idSet.contains(r.targetId!),
+        )) {
+          ruleNotifier.deleteRule(rule.id);
+        }
+      });
 
   void editEntry(String id, String newContent) {
     final index = state.indexWhere((e) => e.id == id);
@@ -476,24 +570,25 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
     _replaceEntry(state[index].copyWith(content: newContent));
   }
 
-  void archiveEntry(String id, {bool archived = true}) {
-    final index = state.indexWhere((entry) => entry.id == id);
-    if (index == -1) return;
-    _replaceEntry(state[index].copyWith(isArchived: archived));
-  }
+  void archiveEntry(String id, {bool archived = true}) =>
+      repo.runGuardedWrite('archive', () {
+        final index = state.indexWhere((entry) => entry.id == id);
+        if (index == -1) return;
+        _replaceEntry(state[index].copyWith(isArchived: archived));
+      });
 
   /// Re-inserts a promoted capture when the Inbox undo action is pressed.
   /// This is intentionally idempotent so a delayed snackbar callback cannot
   /// create duplicate source rows.
-  void restoreEntry(DiaryEntry entry) {
+  void restoreEntry(DiaryEntry entry) => repo.runGuardedWrite('restore', () {
     final existingIndex = state.indexWhere((item) => item.id == entry.id);
     if (existingIndex == -1) {
-      state = [entry, ...state];
+      workspaceState = [entry, ...state];
       _save(entry);
     } else {
       _replaceEntry(entry);
     }
-  }
+  });
 
   void convertToEvent(
     String id,
@@ -516,36 +611,48 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
     );
   }
 
-  void rescheduleEvent(String id, DateTime startAt, {int? durationMinutes}) {
-    final index = state.indexWhere((entry) => entry.id == id);
-    if (index == -1) return;
-    final current = state[index];
-    _replaceEntry(
-      current.copyWith(eventTime: startAt, durationMinutes: durationMinutes),
-    );
-    final ruleNotifier = ref.read(reminderRuleProvider.notifier);
-    final rule = ruleNotifier.ruleForTarget('event', id);
-    if (rule != null && rule.scheduleType == 'once') {
-      ruleNotifier.updateRule(rule.copyWith(anchorTime: startAt));
-    }
-  }
+  void rescheduleEvent(String id, DateTime startAt, {int? durationMinutes}) =>
+      repo.runGuardedWrite('update', () {
+        final index = state.indexWhere((entry) => entry.id == id);
+        if (index == -1) return;
+        final current = state[index];
+        _replaceEntry(
+          current.copyWith(
+            eventTime: startAt,
+            durationMinutes: durationMinutes,
+          ),
+        );
+        final ruleNotifier = ref.read(reminderRuleProvider.notifier);
+        final rule = ruleNotifier.ruleForTarget('event', id);
+        if (rule != null && rule.scheduleType == 'once') {
+          ruleNotifier.updateRule(rule.copyWith(anchorTime: startAt));
+        }
+      });
 
   void editEntryFull(DiaryEntry updated) {
     _replaceEntry(updated);
   }
 
-  void _replaceEntry(DiaryEntry updated) {
+  void _replaceEntry(DiaryEntry updated) => repo.runGuardedWrite('update', () {
     final index = state.indexWhere((e) => e.id == updated.id);
     if (index == -1) return;
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
+    workspaceState = [
+      ...state.sublist(0, index),
+      updated,
+      ...state.sublist(index + 1),
+    ];
     _save(updated);
-  }
+  });
 
   /// Confirms a reminder candidate when it has enough information to create a
-  /// real trigger. A one-off todo without a scheduled time or deadline is
-  /// deliberately left pending: confirming it used to clear the card while
-  /// creating no reminder at all.
-  bool confirmAiReminder(AiReminderConfirmation confirmation) {
+  /// real trigger. A one-off todo without a scheduled time or deadline stays
+  /// pending until the user explicitly chooses a reminder time. That choice is
+  /// passed as [explicitReminderAt] and becomes an independent reminder linked
+  /// to the todo; it never writes to the todo's own schedule.
+  bool confirmAiReminder(
+    AiReminderConfirmation confirmation, {
+    DateTime? explicitReminderAt,
+  }) => repo.runGuardedWrite('create', () {
     if (confirmation.entry.category == 'event' &&
         confirmation.entry.eventTime != null) {
       _syncAiEventReminderRule(
@@ -558,31 +665,41 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
           .read(todoListProvider)
           .where((todo) => todo.sourceEntryId == confirmation.entry.id)
           .toList();
+      if (todos.isEmpty) return false;
       final recurring = const [
         'daily',
         'weekly',
         'every_n_days',
         'monthly',
       ].contains(confirmation.intent.reminder.scheduleType);
+      final intentAnchor = confirmation.intent.scheduledAt;
       final allHaveAnchors =
-          recurring ||
-          (todos.isNotEmpty &&
-              todos.every(
-                (todo) => todo.scheduledAt != null || todo.deadline != null,
-              ));
+          explicitReminderAt != null ||
+          intentAnchor != null ||
+          todos.every((todo) {
+            return todo.scheduledAt != null ||
+                (!recurring && todo.deadline != null);
+          });
       if (!allHaveAnchors) return false;
       for (final todo in todos) {
+        final independentReminderAt =
+            explicitReminderAt ??
+            (intentAnchor != null && todo.scheduledAt == null
+                ? intentAnchor
+                : null);
         _syncAiTodoReminderRule(
           todo,
           intent: confirmation.intent,
           now: DateTime.now(),
+          explicitReminderAt: independentReminderAt,
+          title: confirmation.entry.aiSummary,
           requiresConfirmation: false,
         );
       }
     }
     PendingConfirmationService.clear(confirmation.entry.id);
     return true;
-  }
+  });
 
   void _syncAiEventReminderRule(
     DiaryEntry entry, {
@@ -629,12 +746,15 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
   }
 
   /// Creates the reminder attached to an AI-created todo. Deadline reminders
-  /// are kept separate and are already synchronized by [TodoListNotifier];
-  /// this method only handles a requested execution cue or a recurring habit.
+  /// are kept separate and are already synchronized by [TodoListNotifier]. A
+  /// user-picked time may instead create an independent custom reminder while
+  /// retaining the todo link.
   void _syncAiTodoReminderRule(
     TodoTask todo, {
     required AiParsedIntent intent,
     required DateTime now,
+    DateTime? explicitReminderAt,
+    String? title,
     bool requiresConfirmation = false,
   }) {
     final candidate = intent.reminder;
@@ -648,6 +768,49 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
         ? const [0]
         : candidate.advanceMinutes;
     final notifier = ref.read(reminderRuleProvider.notifier);
+
+    // A user-picked time is a reminder in its own right. Keep it linked to
+    // the todo for context, but do not write it into TodoTask.scheduledAt (the
+    // latter is a planning decision, not a notification decision).
+    if (explicitReminderAt != null) {
+      final existing = notifier.state.cast<ReminderRule?>().firstWhere(
+        (rule) =>
+            rule?.isCustomReminder == true &&
+            rule?.isActive == true &&
+            rule?.targetType == 'todo' &&
+            rule?.targetId == todo.id &&
+            rule?.anchorTime?.isAtSameMomentAs(explicitReminderAt) == true,
+        orElse: () => null,
+      );
+      if (existing != null) return;
+      notifier.addRule(
+        ReminderRule(
+          title: title?.trim().isNotEmpty == true ? title!.trim() : todo.title,
+          targetType: 'todo',
+          targetId: todo.id,
+          category: todo.category,
+          importance: candidate.enabled ? intent.importance : 'normal',
+          disturbanceLevel: intent.disturbanceLevel,
+          scheduleType: recurring ? candidate.scheduleType : 'once',
+          scheduleInterval: candidate.scheduleInterval,
+          scheduleDay: candidate.scheduleDay,
+          byDay: candidate.byDay,
+          byMonthDay:
+              candidate.scheduleType == 'monthly' &&
+                  candidate.scheduleDay != null
+              ? [candidate.scheduleDay!]
+              : null,
+          anchorTime: explicitReminderAt,
+          advanceMinutes: advances,
+          status: 'active',
+          generatedByAi: true,
+          requiresConfirmation: requiresConfirmation,
+          note: '自定义提醒',
+          createdAt: todo.createdAt,
+        ),
+      );
+      return;
+    }
 
     // A once reminder without a planned execution time is already covered by
     // the independent deadline rule. Preserve the student's requested lead
@@ -707,7 +870,7 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
   }
 
   void _save(DiaryEntry entry) {
-    Hive.box(DBService.diaryBoxName).put(entry.id, entry.toJson());
+    repo.putDiary(entry);
   }
 
   static String _priorityForImportance(String importance) {
@@ -719,12 +882,16 @@ class DiaryNotifier extends Notifier<List<DiaryEntry>> {
   }
 }
 
-class TodoListNotifier extends Notifier<List<TodoTask>> {
+class TodoListNotifier extends Notifier<List<TodoTask>>
+    with WorkspaceListState<TodoTask> {
+  @override
+  String recordId(TodoTask row) => row.id;
+
   DateTime? _lastRecurringRefreshDay;
 
   @override
-  List<TodoTask> build() {
-    final box = Hive.box(DBService.todoBoxName);
+  List<TodoTask> readStoredRows() {
+    final box = repo.todoBox;
     final todos = <TodoTask>[];
     for (final value in box.values) {
       if (value is Map) {
@@ -749,7 +916,7 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
     DateTime? deadline,
     List<String> tags = const [],
     bool monthVisibility = true,
-  }) {
+  }) => repo.runGuardedWrite('create', () {
     final trimmedTitle = title.trim();
     if (trimmedTitle.isEmpty) throw ArgumentError('title must not be empty');
 
@@ -779,115 +946,242 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
       tags: tags,
       monthVisibility: monthVisibility,
     );
-    state = [todo, ...state];
-    Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
+    workspaceState = [todo, ...state];
+    repo.putTodo(todo);
+    _syncOpeningReminder(todo);
     _syncDeadlineReminder(todo);
     return todo;
-  }
+  });
 
-  void updateTodo(TodoTask updated) {
+  void updateTodo(TodoTask updated) => repo.runGuardedWrite('update', () {
+    if (repo.isRestoring) {
+      _replaceTodo(updated);
+      return;
+    }
+    updated = _reviewChangedFacts(updated);
     final index = state.indexWhere((t) => t.id == updated.id);
     if (index == -1) return;
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(updated.id, updated.toJson());
+    final wasCompleted = state[index].isCompleted;
+    workspaceState = [
+      ...state.sublist(0, index),
+      updated,
+      ...state.sublist(index + 1),
+    ];
+    repo.putTodo(updated);
+    _syncOpeningReminder(updated);
     _syncDeadlineReminder(updated);
     // A detail edit can change the schedule (or the title/category shown in
     // the notification) without going through rescheduleTodo. Keep the
     // execution reminder attached to the same source of truth.
     _syncScheduledReminder(updated);
+    if (updated.isCompleted || wasCompleted) {
+      _syncCompletionReminderLifecycle(updated.id, updated.isCompleted);
+    }
+  });
+
+  Future<void> saveTodo(TodoTask updated) =>
+      repo.manualWrite('update', () async {
+        updated = _reviewChangedFacts(updated);
+        if (!state.any((todo) => todo.id == updated.id)) {
+          throw StateError('事项已被移除，请重新打开。');
+        }
+        final wasCompleted = state
+            .firstWhere((todo) => todo.id == updated.id)
+            .isCompleted;
+        await repo.putTodo(updated);
+        // Another edit or deletion can win while the disk write is pending.
+        if (!ChangeLogService.sameJson(
+          repo.todoBox.get(updated.id),
+          updated.toJson(),
+        )) {
+          return;
+        }
+        workspaceState = [
+          for (final todo in state) todo.id == updated.id ? updated : todo,
+        ];
+        _syncOpeningReminder(updated);
+        _syncDeadlineReminder(updated);
+        _syncScheduledReminder(updated);
+        if (updated.isCompleted || wasCompleted) {
+          _syncCompletionReminderLifecycle(updated.id, updated.isCompleted);
+        }
+      });
+
+  /// Publish a manually created task only after the task and its independent
+  /// reminder roles have been written. A failed form save leaves no new item.
+  Future<TodoTask> createTodo(TodoTask todo, {ReminderRule? routine}) async {
+    final validation = todo.validationMessage;
+    if (validation != null) throw ArgumentError(validation);
+    final todos = repo.todoBox;
+    final reminders = repo.reminderBox;
+    if (todos.containsKey(todo.id) || state.any((t) => t.id == todo.id)) {
+      throw StateError('事项已存在');
+    }
+    final generated = <ReminderRule>[
+      if (todo.opensAt != null)
+        ReminderRule(
+          id: 'todo-opening-${todo.id}',
+          title: todo.title,
+          targetType: 'todo',
+          targetId: todo.id,
+          category: todo.category,
+          anchorTime: todo.opensAt,
+          advanceMinutes: const [0],
+          note: '开放提醒',
+        ),
+      if (todo.deadline != null)
+        ReminderRule(
+          id: 'todo-deadline-${todo.id}',
+          title: todo.title,
+          targetType: 'todo',
+          targetId: todo.id,
+          category: todo.category,
+          anchorTime: todo.deadline,
+          advanceMinutes: const [60],
+          note: '作业截止前一小时提醒',
+        ),
+      ?routine,
+    ];
+    if (generated.any(
+      (rule) =>
+          reminders.containsKey(rule.id) ||
+          rule.targetId != todo.id ||
+          rule.targetType != 'todo',
+    )) {
+      throw StateError('提醒记录冲突');
+    }
+    await repo.manualWrite('create', () async {
+      await repo.putTodo(todo, flush: true);
+      await repo.putReminders(generated, flush: true);
+    });
+    workspaceState = [todo, ...state.where((row) => row.id != todo.id)];
+    ref.invalidate(reminderRuleProvider);
+    repo.onRollback(() => ref.invalidate(reminderRuleProvider));
+    return todo;
   }
 
-  void archiveTodo(String id, {bool archived = true}) {
-    final todo = state.cast<TodoTask?>().firstWhere(
-      (item) => item?.id == id,
-      orElse: () => null,
-    );
+  Future<void> deleteTodoPersisted(String id) =>
+      repo.manualWrite('delete', () async {
+        deleteTodo(id);
+      });
+
+  void restoreTodo(TodoTask todo) => repo.runGuardedWrite('restore', () {
+    workspaceState = [todo, ...state.where((row) => row.id != todo.id)];
+    repo.putTodo(todo);
+  });
+
+  TodoTask _reviewChangedFacts(TodoTask updated) {
+    final previous = state.where((todo) => todo.id == updated.id).firstOrNull;
+    if (previous != null &&
+        previous.context.verifiedAt == updated.context.verifiedAt &&
+        updated.context.informationStatus == InformationStatus.confirmed &&
+        (previous.title != updated.title ||
+            previous.opensAt != updated.opensAt ||
+            previous.deadline != updated.deadline) &&
+        previous.context.informationStatus == InformationStatus.confirmed) {
+      return updated.copyWith(
+        context: updated.context.copyWith(
+          informationStatus: InformationStatus.unverified,
+          clearVerifiedAt: true,
+        ),
+      );
+    }
+    return updated;
+  }
+
+  void archiveTodo(String id, {bool archived = true}) =>
+      repo.runGuardedWrite('archive', () {
+        final todo = state.cast<TodoTask?>().firstWhere(
+          (item) => item?.id == id,
+          orElse: () => null,
+        );
+        if (todo == null) return;
+        updateTodo(todo.copyWith(isArchived: archived));
+      });
+
+  void rescheduleTodo(String id, DateTime? scheduledAt) =>
+      repo.runGuardedWrite('update', () {
+        final todo = state.where((row) => row.id == id).firstOrNull;
+        if (todo == null) return;
+        final updated = todo.copyWith(
+          scheduledAt: scheduledAt,
+          clearScheduledAt: scheduledAt == null,
+        );
+        _replaceTodo(updated);
+        _syncScheduledReminder(updated);
+      });
+
+  void rescheduleTodos(Iterable<String> ids, DateTime? scheduledAt) =>
+      repo.runGuardedWrite('update', () {
+        final updated = _editTodos(
+          ids,
+          (todo) => todo.copyWith(
+            scheduledAt: scheduledAt,
+            clearScheduledAt: scheduledAt == null,
+          ),
+        );
+        for (final todo in updated) {
+          _syncScheduledReminder(todo);
+        }
+      });
+
+  void toggleTodo(String id) => repo.runGuardedWrite('update', () {
+    final todo = state.where((row) => row.id == id).firstOrNull;
     if (todo == null) return;
-    updateTodo(todo.copyWith(isArchived: archived));
-  }
+    final updated = todo.copyWith(isCompleted: !todo.isCompleted);
+    _replaceTodo(updated);
+    _syncCompletionReminderLifecycle(id, updated.isCompleted);
+  });
 
-  void rescheduleTodo(String id, DateTime? scheduledAt) {
-    final index = state.indexWhere((todo) => todo.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    todo.scheduledAt = scheduledAt;
-    state = [...state.sublist(0, index), todo, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
-    _syncScheduledReminder(todo);
-  }
-
-  void rescheduleTodos(Iterable<String> ids, DateTime? scheduledAt) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in state) {
-      if (!idSet.contains(todo.id)) continue;
-      todo.scheduledAt = scheduledAt;
-      box.put(todo.id, todo.toJson());
-    }
-    state = [...state];
-    for (final todo in state.where((item) => idSet.contains(item.id))) {
-      _syncScheduledReminder(todo);
-    }
-  }
-
-  void toggleTodo(String id) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    todo.isCompleted = !todo.isCompleted;
-    state = [...state.sublist(0, index), todo, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
-    _syncCompletionReminderLifecycle(todo.id, todo.isCompleted);
-  }
-
-  void deleteTodo(String id) {
+  void deleteTodo(String id) => repo.runGuardedWrite('delete', () {
     final todo = state.cast<TodoTask?>().firstWhere(
       (t) => t?.id == id,
       orElse: () => null,
     );
     if (todo == null) return;
 
-    state = state.where((t) => t.id != id).toList();
-    Hive.box(DBService.todoBoxName).delete(id);
+    workspaceState = state.where((t) => t.id != id).toList();
+    repo.deleteTodo(id);
     ref.read(reminderRuleProvider.notifier).archiveRulesForTarget('todo', id);
 
     // 向上级联：如果该待办来自某个 DiaryEntry 且没有其他待办引用它，删除源条目
     _cascadeDeleteSourceEntry(todo);
-  }
+  });
 
   /// Removes a generated todo without cascading into its source capture.
   ///
   /// Batch conversion and other undo paths restore the original capture
   /// separately. Using [deleteTodo] there would see that restored source and
   /// immediately delete it again, so keep this inverse operation explicit.
-  void removeTodoWithoutCascade(String id) {
-    final todo = state.cast<TodoTask?>().firstWhere(
-      (item) => item?.id == id,
-      orElse: () => null,
-    );
-    if (todo == null) return;
-    state = state.where((item) => item.id != id).toList();
-    Hive.box(DBService.todoBoxName).delete(id);
-    final rules = ref.read(reminderRuleProvider);
-    for (final rule in rules.where(
-      (rule) => rule.targetType == 'todo' && rule.targetId == id,
-    )) {
-      ref.read(reminderRuleProvider.notifier).removeRuleWithoutCascade(rule.id);
-    }
-  }
+  void removeTodoWithoutCascade(String id) =>
+      repo.runGuardedWrite('delete', () {
+        final todo = state.cast<TodoTask?>().firstWhere(
+          (item) => item?.id == id,
+          orElse: () => null,
+        );
+        if (todo == null) return;
+        workspaceState = state.where((item) => item.id != id).toList();
+        repo.deleteTodo(id);
+        final rules = ref.read(reminderRuleProvider);
+        for (final rule in rules.where(
+          (rule) => rule.targetType == 'todo' && rule.targetId == id,
+        )) {
+          ref
+              .read(reminderRuleProvider.notifier)
+              .removeRuleWithoutCascade(rule.id);
+        }
+      });
 
-  void deleteTodos(Iterable<String> ids) {
+  void deleteTodos(Iterable<String> ids) => repo.runGuardedWrite('delete', () {
     final idSet = ids.toSet();
     if (idSet.isEmpty) return;
 
     // 先收集所有待删除的 todo，用于级联判断
     final toDelete = state.where((t) => idSet.contains(t.id)).toList();
 
-    state = state.where((t) => !idSet.contains(t.id)).toList();
-    final box = Hive.box(DBService.todoBoxName);
+    workspaceState = state.where((t) => !idSet.contains(t.id)).toList();
+    repo.deleteTodos(idSet);
     for (final id in idSet) {
-      box.delete(id);
       ref.read(reminderRuleProvider.notifier).archiveRulesForTarget('todo', id);
     }
 
@@ -895,7 +1189,7 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
     for (final todo in toDelete) {
       _cascadeDeleteSourceEntry(todo);
     }
-  }
+  });
 
   /// 如果 [todo] 有 sourceEntryId，且删除后没有其他待办引用同一源条目，
   /// 则级联删除源 DiaryEntry（该条目会进一步级联清理关联的 ReminderRule）。
@@ -915,84 +1209,70 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
     ref.read(allEntriesProvider.notifier).deleteEntry(sourceId);
   }
 
-  void setPriority(String id, String priority) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    todo.priority = priority;
-    state = [...state.sublist(0, index), todo, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
+  void setPriority(String id, String priority) =>
+      repo.runGuardedWrite('update', () {
+        _editTodos([id], (todo) => todo.copyWith(priority: priority));
+      });
+
+  void setPriorityForTodos(Iterable<String> ids, String priority) =>
+      repo.runGuardedWrite('update', () {
+        _editTodos(ids, (todo) => todo.copyWith(priority: priority));
+      });
+
+  void setCategory(String id, String category) =>
+      repo.runGuardedWrite('update', () {
+        _editTodos(
+          [id],
+          (todo) => todo.copyWith(
+            category: category.trim().isEmpty ? 'general' : category.trim(),
+          ),
+        );
+      });
+
+  void setCategoryForTodos(Iterable<String> ids, String category) =>
+      repo.runGuardedWrite('update', () {
+        final normalized = category.trim().isEmpty
+            ? 'general'
+            : category.trim();
+        _editTodos(ids, (todo) => todo.copyWith(category: normalized));
+      });
+
+  void setTagsForTodos(Iterable<String> ids, List<String> tags) =>
+      repo.runGuardedWrite('update', () {
+        _editTodos(ids, (todo) => todo.copyWith(tags: List.of(tags)));
+      });
+
+  void completeTodos(Iterable<String> ids, {required bool completed}) =>
+      repo.runGuardedWrite('update', () {
+        final updated = _editTodos(
+          ids,
+          (todo) => todo.copyWith(isCompleted: completed),
+        );
+        for (final todo in updated) {
+          _syncCompletionReminderLifecycle(todo.id, completed);
+        }
+      });
+
+  void _replaceTodo(TodoTask updated) {
+    workspaceState = [
+      for (final todo in state) todo.id == updated.id ? updated : todo,
+    ];
+    repo.putTodo(updated);
   }
 
-  void setPriorityForTodos(Iterable<String> ids, String priority) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    final updated = <TodoTask>[];
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in state) {
-      if (idSet.contains(todo.id)) {
-        todo.priority = priority;
-        box.put(todo.id, todo.toJson());
-      }
-      updated.add(todo);
-    }
-    state = updated;
-  }
-
-  void setCategory(String id, String category) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    todo.category = category.trim().isEmpty ? 'general' : category.trim();
-    state = [...state.sublist(0, index), todo, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(todo.id, todo.toJson());
-  }
-
-  void setCategoryForTodos(Iterable<String> ids, String category) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    final normalized = category.trim().isEmpty ? 'general' : category.trim();
-    final updated = <TodoTask>[];
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in state) {
-      if (idSet.contains(todo.id)) {
-        todo.category = normalized;
-        box.put(todo.id, todo.toJson());
-      }
-      updated.add(todo);
-    }
-    state = updated;
-  }
-
-  void setTagsForTodos(Iterable<String> ids, List<String> tags) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    final updated = <TodoTask>[];
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in state) {
-      if (idSet.contains(todo.id)) {
-        todo.tags = List<String>.from(tags);
-        box.put(todo.id, todo.toJson());
-      }
-      updated.add(todo);
-    }
-    state = updated;
-  }
-
-  void completeTodos(Iterable<String> ids, {required bool completed}) {
-    final idSet = ids.toSet();
-    if (idSet.isEmpty) return;
-    final updated = <TodoTask>[];
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in state) {
-      if (idSet.contains(todo.id)) {
-        todo.isCompleted = completed;
-        box.put(todo.id, todo.toJson());
-        _syncCompletionReminderLifecycle(todo.id, completed);
-      }
-      updated.add(todo);
-    }
-    state = updated;
+  List<TodoTask> _editTodos(
+    Iterable<String> ids,
+    TodoTask Function(TodoTask) edit,
+  ) {
+    final selected = ids.toSet();
+    final updated = {
+      for (final todo in state)
+        if (selected.contains(todo.id)) todo.id: edit(todo),
+    };
+    if (updated.isEmpty) return [];
+    workspaceState = [for (final todo in state) updated[todo.id] ?? todo];
+    repo.putTodos(updated.values);
+    return updated.values.toList();
   }
 
   void _syncCompletionReminderLifecycle(String todoId, bool completed) {
@@ -1005,93 +1285,65 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
   }
 
   void editTitle(String id, String newTitle) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    final updated = TodoTask(
-      id: todo.id,
-      title: newTitle,
-      createdAt: todo.createdAt,
-      isCompleted: todo.isCompleted,
-      subNotes: todo.subNotes,
-      priority: todo.priority,
-      category: todo.category,
-      inheritCount: todo.inheritCount,
-      sourceEntryId: todo.sourceEntryId,
-      opensAt: todo.opensAt,
-      scheduledAt: todo.scheduledAt,
-      estimatedMinutes: todo.estimatedMinutes,
-      taskKind: todo.taskKind,
-      attentionDate: todo.attentionDate,
-      attentionConfirmed: todo.attentionConfirmed,
-      deadline: todo.deadline,
-      tags: todo.tags,
-      monthVisibility: todo.monthVisibility,
-      isArchived: todo.isArchived,
-    );
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(updated.id, updated.toJson());
-    _syncDeadlineReminder(updated);
-    _syncScheduledReminder(updated);
+    final todo = state.where((todo) => todo.id == id).firstOrNull;
+    if (todo != null) updateTodo(todo.copyWith(title: newTitle));
   }
 
   void setDeadline(String id, DateTime? deadline) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    final updated = TodoTask(
-      id: todo.id,
-      title: todo.title,
-      createdAt: todo.createdAt,
-      isCompleted: todo.isCompleted,
-      subNotes: todo.subNotes,
-      priority: todo.priority,
-      category: todo.category,
-      inheritCount: todo.inheritCount,
-      sourceEntryId: todo.sourceEntryId,
-      opensAt: todo.opensAt,
-      scheduledAt: todo.scheduledAt,
-      estimatedMinutes: todo.estimatedMinutes,
-      taskKind: todo.taskKind,
-      attentionDate: todo.attentionDate,
-      attentionConfirmed: todo.attentionConfirmed,
-      deadline: deadline,
-      tags: todo.tags,
-      monthVisibility: todo.monthVisibility,
-      isArchived: todo.isArchived,
-    );
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(updated.id, updated.toJson());
-    _syncDeadlineReminder(updated);
-    _syncScheduledReminder(updated);
+    final todo = state.where((todo) => todo.id == id).firstOrNull;
+    if (todo != null) {
+      updateTodo(
+        todo.copyWith(deadline: deadline, clearDeadline: deadline == null),
+      );
+    }
   }
 
   void setOpensAt(String id, DateTime? opensAt) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    final updated = TodoTask(
-      id: todo.id,
-      title: todo.title,
-      createdAt: todo.createdAt,
-      isCompleted: todo.isCompleted,
-      subNotes: todo.subNotes,
-      priority: todo.priority,
-      category: todo.category,
-      inheritCount: todo.inheritCount,
-      sourceEntryId: todo.sourceEntryId,
-      opensAt: opensAt,
-      scheduledAt: todo.scheduledAt,
-      estimatedMinutes: todo.estimatedMinutes,
-      taskKind: todo.taskKind,
-      attentionDate: todo.attentionDate,
-      attentionConfirmed: todo.attentionConfirmed,
-      deadline: todo.deadline,
-      tags: todo.tags,
-      monthVisibility: todo.monthVisibility,
-      isArchived: todo.isArchived,
+    final todo = state.where((todo) => todo.id == id).firstOrNull;
+    if (todo != null) {
+      updateTodo(
+        todo.copyWith(opensAt: opensAt, clearOpensAt: opensAt == null),
+      );
+    }
+  }
+
+  void _syncOpeningReminder(TodoTask todo) {
+    final notifier = ref.read(reminderRuleProvider.notifier);
+    final existing = notifier.ruleForTodoOpening(todo.id);
+    if (todo.opensAt == null) {
+      if (existing != null) {
+        notifier.updateRule(existing.copyWith(status: 'archived'));
+      }
+      return;
+    }
+    if (existing != null) {
+      notifier.updateRule(
+        existing.copyWith(
+          title: todo.title,
+          category: todo.category,
+          anchorTime: todo.opensAt,
+          status:
+              existing.status == 'archived' && !existing.archivedByCompletion
+              ? 'active'
+              : existing.status,
+        ),
+      );
+      return;
+    }
+    notifier.upsertRuleForTarget(
+      ReminderRule(
+        id: 'todo-opening-${todo.id}',
+        title: todo.title,
+        targetType: 'todo',
+        targetId: todo.id,
+        category: todo.category,
+        scheduleType: 'once',
+        anchorTime: todo.opensAt,
+        advanceMinutes: const [0],
+        status: 'active',
+        note: '开放提醒',
+      ),
     );
-    updateTodo(updated);
   }
 
   void _syncDeadlineReminder(TodoTask todo) {
@@ -1111,7 +1363,10 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
           title: todo.title,
           category: todo.category,
           anchorTime: todo.deadline,
-          status: existing.status == 'archived' ? 'active' : existing.status,
+          status:
+              existing.status == 'archived' && !existing.archivedByCompletion
+              ? 'active'
+              : existing.status,
         ),
       );
       return;
@@ -1166,90 +1421,53 @@ class TodoListNotifier extends Notifier<List<TodoTask>> {
     }
   }
 
-  void setTags(String id, List<String> tags) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    final updated = TodoTask(
-      id: todo.id,
-      title: todo.title,
-      createdAt: todo.createdAt,
-      isCompleted: todo.isCompleted,
-      subNotes: todo.subNotes,
-      priority: todo.priority,
-      category: todo.category,
-      inheritCount: todo.inheritCount,
-      sourceEntryId: todo.sourceEntryId,
-      opensAt: todo.opensAt,
-      scheduledAt: todo.scheduledAt,
-      estimatedMinutes: todo.estimatedMinutes,
-      taskKind: todo.taskKind,
-      attentionDate: todo.attentionDate,
-      attentionConfirmed: todo.attentionConfirmed,
-      deadline: todo.deadline,
-      tags: tags,
-      monthVisibility: todo.monthVisibility,
-      isArchived: todo.isArchived,
-    );
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(updated.id, updated.toJson());
-    _syncDeadlineReminder(updated);
-  }
+  void setTags(String id, List<String> tags) =>
+      repo.runGuardedWrite('update', () {
+        final todo = state.where((row) => row.id == id).firstOrNull;
+        if (todo == null) return;
+        final updated = todo.copyWith(tags: List.of(tags));
+        _replaceTodo(updated);
+        _syncDeadlineReminder(updated);
+      });
 
-  void setMonthVisibility(String id, bool monthVisibility) {
-    final index = state.indexWhere((t) => t.id == id);
-    if (index == -1) return;
-    final todo = state[index];
-    final updated = TodoTask(
-      id: todo.id,
-      title: todo.title,
-      createdAt: todo.createdAt,
-      isCompleted: todo.isCompleted,
-      subNotes: todo.subNotes,
-      priority: todo.priority,
-      category: todo.category,
-      inheritCount: todo.inheritCount,
-      sourceEntryId: todo.sourceEntryId,
-      opensAt: todo.opensAt,
-      scheduledAt: todo.scheduledAt,
-      estimatedMinutes: todo.estimatedMinutes,
-      taskKind: todo.taskKind,
-      attentionDate: todo.attentionDate,
-      attentionConfirmed: todo.attentionConfirmed,
-      deadline: todo.deadline,
-      tags: todo.tags,
-      monthVisibility: monthVisibility,
-      isArchived: todo.isArchived,
-    );
-    state = [...state.sublist(0, index), updated, ...state.sublist(index + 1)];
-    Hive.box(DBService.todoBoxName).put(updated.id, updated.toJson());
-    _syncDeadlineReminder(updated);
-  }
+  void setMonthVisibility(String id, bool monthVisibility) =>
+      repo.runGuardedWrite('update', () {
+        final todo = state.where((row) => row.id == id).firstOrNull;
+        if (todo == null) return;
+        final updated = todo.copyWith(monthVisibility: monthVisibility);
+        _replaceTodo(updated);
+        _syncDeadlineReminder(updated);
+      });
 
-  void refreshRecurringTodos(DateTime now) {
-    final today = DateTime(now.year, now.month, now.day);
-    // Resume callbacks can fire many times in one day. A completed daily
-    // task must stay completed until the next occurrence, not be reopened
-    // merely because the user switched back to ZenDiary.
-    if (!RuntimeReminderService.shouldRefreshRecurringTodos(
-      _lastRecurringRefreshDay,
-      now,
-    )) {
-      return;
-    }
-    _lastRecurringRefreshDay = today;
-    final rules = ref.read(reminderRuleProvider);
+  void refreshRecurringTodos(DateTime now) =>
+      repo.runSyncInActionScope(ChangeSource.manual, () {
+        final today = DateTime(now.year, now.month, now.day);
+        // Resume callbacks can fire many times in one day. A completed daily
+        // task must stay completed until the next occurrence, not be reopened
+        // merely because the user switched back to ZenDiary.
+        if (!RuntimeReminderService.shouldRefreshRecurringTodos(
+          _lastRecurringRefreshDay,
+          now,
+        )) {
+          return;
+        }
+        final previousDay = _lastRecurringRefreshDay;
+        repo.onRollback(() {
+          if (_lastRecurringRefreshDay == today) {
+            _lastRecurringRefreshDay = previousDay;
+          }
+        });
+        _lastRecurringRefreshDay = today;
+        final rules = ref.read(reminderRuleProvider);
 
-    final resets = RuntimeReminderService.computeRecurringTodoResets(
-      state,
-      rules,
-      now,
-    );
-    if (resets.isEmpty) return;
-    final box = Hive.box(DBService.todoBoxName);
-    for (final todo in resets) {
-      box.put(todo.id, todo.toJson());
-    }
-    state = [...state]; // 触发重建
-  }
+        final resets = RuntimeReminderService.computeRecurringTodoResets(
+          [for (final todo in state) todo.copyWith()],
+          rules,
+          now,
+        );
+        if (resets.isEmpty) return;
+        final updated = {for (final todo in resets) todo.id: todo};
+        repo.putTodos(resets);
+        workspaceState = [for (final todo in state) updated[todo.id] ?? todo];
+      });
 }

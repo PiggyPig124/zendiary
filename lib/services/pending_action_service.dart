@@ -6,10 +6,10 @@ import '../models/pending_action_preview.dart';
 /// Persists high-impact AI operation previews until the student explicitly
 /// confirms or dismisses each one.
 class PendingActionService {
-  static const _key = 'pending_action_previews_v1';
+  static const String storageKey = 'pending_action_previews_v1';
 
   static List<PendingActionPreview> loadAll() {
-    final raw = Hive.box(DBService.settingsBoxName).get(_key);
+    final raw = Hive.box(DBService.settingsBoxName).get(storageKey);
     if (raw is! List) return <PendingActionPreview>[];
     return raw
         .whereType<Map>()
@@ -29,7 +29,7 @@ class PendingActionService {
     }
     await Hive.box(
       DBService.settingsBoxName,
-    ).put(_key, pending.map((item) => item.toJson()).toList());
+    ).put(storageKey, pending.map((item) => item.toJson()).toList());
   }
 
   static void clear(PendingActionPreview preview) {
@@ -38,15 +38,18 @@ class PendingActionService {
       return !_samePreviewMatcher(preview)(item);
     }).toList();
     if (remaining.isEmpty) {
-      box.delete(_key);
+      box.delete(storageKey);
     } else {
-      box.put(_key, remaining.map((item) => item.toJson()).toList());
+      box.put(storageKey, remaining.map((item) => item.toJson()).toList());
     }
   }
 
   static Future<void> clearAll() async {
-    await Hive.box(DBService.settingsBoxName).delete(_key);
+    await Hive.box(DBService.settingsBoxName).delete(storageKey);
   }
+
+  static int pendingCount() =>
+      Hive.isBoxOpen(DBService.settingsBoxName) ? loadAll().length : 0;
 
   static bool Function(PendingActionPreview) _samePreviewMatcher(
     PendingActionPreview expected,

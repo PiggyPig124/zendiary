@@ -6,8 +6,8 @@ import 'package:zendiary/models/reminder_rule.dart';
 import 'package:zendiary/models/todo_task.dart';
 import 'package:zendiary/providers/app_providers.dart';
 import 'package:zendiary/providers/reminder_rule_provider.dart';
-import 'package:zendiary/views/workspace/today_focus_card.dart';
 import 'package:zendiary/views/workspace/today_missed_section.dart';
+import 'package:zendiary/views/workspace/today_todo_board.dart';
 import 'package:zendiary/views/workspace/workspace_views.dart';
 
 class _MissedClock extends CurrentTimeNotifier {
@@ -152,16 +152,18 @@ void main() {
 
     expect(
       find.descendant(
-        of: find.byType(TodayFocusCard),
+        of: find.byType(TodayTodoBoard),
         matching: find.text(todo.title),
       ),
       findsOneWidget,
     );
+    expect(find.text('当前安排'), findsNothing);
+    expect(find.text('接下来'), findsNothing);
     clock.setTime(now.add(const Duration(minutes: 11)));
     await tester.pumpAndSettle();
     expect(
       find.descendant(
-        of: find.byType(TodayFocusCard),
+        of: find.byType(TodayTodoBoard),
         matching: find.text(todo.title),
       ),
       findsNothing,
@@ -287,6 +289,10 @@ void main() {
       await tester.ensureVisible(missedTitle);
       await tester.tap(missedTitle);
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('更多信息'));
+      await tester.tap(find.text('更多信息'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('调整排期'));
       await tester.tap(find.text('调整排期'));
       await tester.pumpAndSettle();
 
@@ -364,18 +370,13 @@ void main() {
       expect(find.byType(TodayMissedSection), findsNothing);
       expect(
         find.descendant(
-          of: find.byType(TodayFocusCard),
+          of: find.byType(TodayTodoBoard),
           matching: find.text(todo.title),
         ),
         findsOneWidget,
       );
-      expect(
-        find.descendant(
-          of: find.byType(TodayFocusCard),
-          matching: find.text('接下来'),
-        ),
-        findsOneWidget,
-      );
+      expect(find.text('当前安排'), findsNothing);
+      expect(find.text('接下来'), findsNothing);
     },
   );
 }

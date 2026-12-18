@@ -84,9 +84,9 @@ class MonthView extends ConsumerWidget {
       }
     }
 
-    // 从待办收集（monthVisibility=true 的计划 / 截止；例行任务由提醒
-    // 负责，不占月历格子）。同一待办在计划日和截止日不同的时候各留
-    // 一个标记，让学生能看见“什么时候做”和“什么时候必须交”。
+    // 从待办收集（monthVisibility=true 的开放 / 计划 / 截止；例行任务
+    // 由提醒负责，不占月历格子）。月历保持低密度，只标记限时任务的
+    // 开放端点；开放后的每一天由周视图和日期详情完整呈现。
     for (final todo in allTodos) {
       if (todo.isCompleted ||
           todo.isArchived ||
@@ -96,6 +96,7 @@ class MonthView extends ConsumerWidget {
       }
       final deadline = todo.deadline;
       final scheduled = todo.scheduledAt;
+      final opening = todo.taskKind == TaskKind.timed ? todo.opensAt : null;
       final deadlineInMonth =
           deadline != null &&
           deadline.year == monthStart.year &&
@@ -104,6 +105,23 @@ class MonthView extends ConsumerWidget {
           scheduled != null &&
           scheduled.year == monthStart.year &&
           scheduled.month == monthStart.month;
+      final openingInMonth =
+          opening != null &&
+          opening.year == monthStart.year &&
+          opening.month == monthStart.month;
+
+      if (openingInMonth &&
+          (deadline == null || !isSameDay(deadline, opening))) {
+        byDay
+            .putIfAbsent(opening.day, () => [])
+            .add(
+              _DayEntry(
+                title: '开放 · ${todo.title}',
+                type: 'opening_todo',
+                source: todo,
+              ),
+            );
+      }
 
       if (deadlineInMonth) {
         byDay
@@ -123,6 +141,7 @@ class MonthView extends ConsumerWidget {
             );
       }
       if (!deadlineInMonth &&
+          !openingInMonth &&
           !scheduledInMonth &&
           deadline == null &&
           scheduled == null &&
@@ -197,7 +216,7 @@ class MonthView extends ConsumerWidget {
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
                         color: isWeekend
-                            ? ZenTheme.textWeekend
+                            ? ZenTheme.textMuted
                             : ZenTheme.textMuted,
                       ),
                     ),
@@ -265,7 +284,7 @@ class MonthView extends ConsumerWidget {
                                         color: isToday
                                             ? ZenTheme.statusToday
                                             : isWeekend
-                                            ? ZenTheme.textWeekend
+                                            ? ZenTheme.textMuted
                                             : ZenTheme.textHeading,
                                       ),
                                     ),
@@ -400,7 +419,7 @@ class MonthView extends ConsumerWidget {
                                             color: isToday
                                                 ? ZenTheme.contentOnAccent
                                                 : isWeekend
-                                                ? ZenTheme.textWeekend
+                                                ? ZenTheme.textMuted
                                                 : ZenTheme.textHeading,
                                           ),
                                         ),
@@ -468,24 +487,9 @@ class MonthView extends ConsumerWidget {
                                       ),
                                       // +N 折叠
                                       if (overflow > 0)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 4,
-                                            vertical: 1,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: ZenTheme.backgroundWarm,
-                                            borderRadius: BorderRadius.circular(
-                                              ZenTheme.radiusXs,
-                                            ),
-                                          ),
-                                          child: Text(
-                                            '+$overflow',
-                                            style: ZenTheme.textStyle(
-                                              fontSize: 9,
-                                              color: ZenTheme.textMuted,
-                                            ),
-                                          ),
+                                        Text(
+                                          '+$overflow',
+                                          style: ZenTheme.labelSmall,
                                         ),
                                     ],
                                   ),
@@ -535,14 +539,18 @@ class MonthView extends ConsumerWidget {
     List<TodoTask> allTodos,
     List<ReminderRule> rules,
   ) {
-    final daySummary = buildTimelineDaySummary(
-      day: date,
+    final daySummary = mergeTimelineCrossDayEvents(
+      buildTimelineDaySummary(
+        day: date,
+        events: allEvents,
+        todos: allTodos,
+        includeOverdueDeadlines: isSameDay(date, DateTime.now()),
+        // The unscheduled strip owns floating tasks; a date sheet should only
+        // show work actually planned for this day or due on this day.
+        floatingTodoPolicy: TimelineFloatingTodoPolicy.exclude,
+        rules: rules,
+      ),
       events: allEvents,
-      todos: allTodos,
-      includeOverdueDeadlines: isSameDay(date, DateTime.now()),
-      // The unscheduled strip owns floating tasks; a date sheet should only
-      // show work actually planned for this day or due on this day.
-      floatingTodoPolicy: TimelineFloatingTodoPolicy.exclude,
       rules: rules,
     );
     final dayEvents = daySummary.events;
@@ -682,21 +690,26 @@ class _DaySummarySheetState extends State<_DaySummarySheet> {
                         : () => widget.onEventTap!(e),
                     child: Padding(
                       padding: const EdgeInsets.only(bottom: 6),
-                      child: Row(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            DateFormat('HH:mm').format(e.sortTime),
-                            style: ZenTheme.labelMedium,
+                            timelineIntervalLabel(
+                              e.sortTime,
+                              e.endTime,
+                              day: widget.date,
+                            ),
+                            style: ZenTheme.labelMedium.copyWith(
+                              color: ZenTheme.interactiveBrown,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              e.aiSummary ?? e.content,
-                              style: ZenTheme.textStyle(
-                                fontSize: 14,
-                                color: ZenTheme.textHeading,
-                              ),
+                          const SizedBox(height: 2),
+                          Text(
+                            e.aiSummary ?? e.content,
+                            style: ZenTheme.textStyle(
+                              fontSize: 14,
+                              color: ZenTheme.textHeading,
                             ),
                           ),
                         ],
@@ -709,11 +722,9 @@ class _DaySummarySheetState extends State<_DaySummarySheet> {
                 const SizedBox(height: 8),
             ],
             if (widget.todos.isNotEmpty) ...[
-              const Text(
+              Text(
                 '待办',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
+                style: ZenTheme.labelMedium.copyWith(
                   color: ZenTheme.statusToday,
                 ),
               ),
@@ -770,14 +781,7 @@ class _DaySummarySheetState extends State<_DaySummarySheet> {
             if (hasReminders) ...[
               if (widget.events.isNotEmpty || widget.todos.isNotEmpty)
                 const SizedBox(height: 4),
-              const Text(
-                '提醒',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: ZenTheme.textMuted,
-                ),
-              ),
+              Text('提醒', style: ZenTheme.labelMedium),
               const SizedBox(height: 6),
               ...widget.reminders.map(
                 (reminder) => Material(

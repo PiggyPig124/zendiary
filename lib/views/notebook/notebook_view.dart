@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +8,7 @@ import 'package:intl/intl.dart';
 import '../../core/theme/zen_theme.dart';
 import '../../models/notebook_entry.dart';
 import '../../providers/notebook_provider.dart';
+import '../../services/sync_models.dart';
 import '../navigation_state.dart';
 import '../common/page_header.dart';
 
@@ -38,6 +41,7 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
   bool _isPreviewMode = false;
   bool _isDirty = false;
   bool _showArchived = false;
+  Timer? _autosaveTimer;
   late TextEditingController _titleCtrl;
   late TextEditingController _contentCtrl;
 
@@ -52,24 +56,66 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
 
   @override
   void dispose() {
+    _autosaveTimer?.cancel();
     _saveCurrentNote();
     _titleCtrl.dispose();
     _contentCtrl.dispose();
     super.dispose();
   }
 
-  void _markDirty() => _isDirty = true;
+  void _markDirty() {
+    _isDirty = true;
+    _autosaveTimer?.cancel();
+    if (_selectedNote != null) {
+      _autosaveTimer = Timer(const Duration(seconds: 2), _saveCurrentNote);
+    }
+  }
 
   void _saveCurrentNote() {
     if (_selectedNote == null || !_isDirty) return;
-    final updated = _selectedNote!.copyWith(
-      title: _titleCtrl.text.trim().isEmpty
-          ? '\u65e0\u6807\u9898'
-          : _titleCtrl.text.trim(),
-      content: _contentCtrl.text,
-    );
-    ref.read(notebookListProvider.notifier).updateNote(updated);
+    _autosaveTimer?.cancel();
+    _autosaveTimer = null;
+    final original = _selectedNote!;
+    final current = ref
+        .read(notebookListProvider)
+        .where((note) => note.id == original.id)
+        .firstOrNull;
+    final title = _titleCtrl.text.trim().isEmpty
+        ? '\u65e0\u6807\u9898'
+        : _titleCtrl.text.trim();
+    final updated = current == null
+        ? NotebookEntry(
+            title: '$title（编辑恢复副本）',
+            content: _contentCtrl.text,
+            tags: original.tags,
+            folder: original.folder,
+          )
+        : current.copyWith(
+            title: title == original.title ? current.title : title,
+            content: _contentCtrl.text == original.content
+                ? current.content
+                : _contentCtrl.text,
+          );
+    if (current == null) {
+      ref.read(notebookListProvider.notifier).addNote(updated);
+    } else {
+      ref.read(notebookListProvider.notifier).updateNote(updated);
+    }
     _selectedNote = updated;
+    _loadControllers(updated);
+  }
+
+  void _loadControllers(NotebookEntry? note) {
+    _autosaveTimer?.cancel();
+    _autosaveTimer = null;
+    _titleCtrl.removeListener(_markDirty);
+    _contentCtrl.removeListener(_markDirty);
+    final title = note?.title == '\u65e0\u6807\u9898' ? '' : note?.title ?? '';
+    final content = note?.content ?? '';
+    if (_titleCtrl.text != title) _titleCtrl.text = title;
+    if (_contentCtrl.text != content) _contentCtrl.text = content;
+    _titleCtrl.addListener(_markDirty);
+    _contentCtrl.addListener(_markDirty);
     _isDirty = false;
   }
 
@@ -105,6 +151,16 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
       });
     }
     ref.read(notebookListProvider.notifier).deleteNote(note.id);
+  }
+
+  void _closeSelectedNote() {
+    _saveCurrentNote();
+    setState(() {
+      _selectedNote = null;
+      _titleCtrl.clear();
+      _contentCtrl.clear();
+      _isDirty = false;
+    });
   }
 
   Future<void> _editNoteMeta(NotebookEntry note) async {
@@ -153,6 +209,28 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<List<NotebookEntry>>(notebookListProvider, (_, notes) {
+      final id = _selectedNote?.id;
+      if (id == null || _isDirty) return;
+      final incoming = notes.where((note) => note.id == id).firstOrNull;
+      if (syncEqual(incoming?.toJson(), _selectedNote?.toJson())) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _isDirty || _selectedNote?.id != id) return;
+        final latest = ref
+            .read(notebookListProvider)
+            .where((note) => note.id == id)
+            .firstOrNull;
+        setState(() {
+          _selectedNote = latest;
+          _loadControllers(latest);
+        });
+      });
+    });
+    ref.listen<int>(navIndexProvider, (previous, next) {
+      if (previous == navIndexNotes && next != navIndexNotes) {
+        _saveCurrentNote();
+      }
+    });
     ref.listen<String?>(selectedNoteIdProvider, (previous, requestedId) {
       if (requestedId == null || requestedId == previous) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -228,7 +306,7 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
                 icon: const Icon(Icons.add),
                 label: Text(widget.createLabel),
                 style: FilledButton.styleFrom(
-                  backgroundColor: ZenTheme.accentMatcha,
+                  backgroundColor: ZenTheme.accentGreen,
                   foregroundColor: ZenTheme.backgroundCard,
                   textStyle: ZenTheme.labelMedium,
                   shape: RoundedRectangleBorder(
@@ -336,7 +414,7 @@ class _NotebookViewState extends ConsumerState<NotebookView> {
                   Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
-                      onPressed: () => setState(() => _selectedNote = null),
+                      onPressed: _closeSelectedNote,
                       icon: const Icon(Icons.arrow_back, size: 17),
                       label: const Text('全部笔记'),
                     ),
@@ -376,8 +454,8 @@ class _NotebookEditor extends StatelessWidget {
       children: [
         Container(
           padding: const EdgeInsets.symmetric(
-            horizontal: ZenTheme.spaceXxxl,
-            vertical: ZenTheme.spaceLg,
+            horizontal: ZenTheme.spaceXl,
+            vertical: ZenTheme.spaceMd,
           ),
           decoration: const BoxDecoration(
             color: ZenTheme.backgroundWarm,
@@ -488,15 +566,15 @@ class _NotebookEditArea extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.all(ZenTheme.spaceHuge),
+      padding: const EdgeInsets.all(ZenTheme.spaceXxl),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           TextField(
             controller: titleController,
             style: ZenTheme.headingZen.copyWith(
-              fontSize: 28,
-              fontWeight: FontWeight.w600,
+              fontSize: 22,
+              fontWeight: FontWeight.w500,
             ),
             decoration: const InputDecoration(
               hintText: '\u65e0\u6807\u9898',
@@ -504,13 +582,13 @@ class _NotebookEditArea extends StatelessWidget {
               border: InputBorder.none,
             ),
           ),
-          const SizedBox(height: ZenTheme.spaceXl),
+          const SizedBox(height: ZenTheme.spaceLg),
           Expanded(
             child: TextField(
               controller: contentController,
               maxLines: null,
               keyboardType: TextInputType.multiline,
-              style: ZenTheme.bodyMain.copyWith(fontSize: 16, height: 1.6),
+              style: ZenTheme.bodyMain,
               decoration: const InputDecoration(
                 hintText: '\u5728\u8fd9\u91cc\u4e66\u5199 Markdown...',
                 hintStyle: ZenTheme.emptyStateSub,
@@ -536,7 +614,7 @@ class _NotebookPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.all(ZenTheme.spaceHuge),
+      padding: const EdgeInsets.all(ZenTheme.spaceXxl),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -545,11 +623,11 @@ class _NotebookPreview extends StatelessWidget {
                 ? '\u65e0\u6807\u9898'
                 : titleController.text,
             style: ZenTheme.headingZen.copyWith(
-              fontSize: 28,
-              fontWeight: FontWeight.w600,
+              fontSize: 22,
+              fontWeight: FontWeight.w500,
             ),
           ),
-          const SizedBox(height: ZenTheme.spaceXxxl),
+          const SizedBox(height: ZenTheme.spaceXl),
           Expanded(
             child: Markdown(
               data: contentController.text.isEmpty
@@ -557,9 +635,9 @@ class _NotebookPreview extends StatelessWidget {
                   : contentController.text,
               padding: EdgeInsets.zero,
               styleSheet: MarkdownStyleSheet(
-                p: ZenTheme.bodyMain.copyWith(fontSize: 16, height: 1.6),
-                h1: ZenTheme.headingZen.copyWith(fontSize: 24),
-                h2: ZenTheme.headingZen.copyWith(fontSize: 20),
+                p: ZenTheme.bodyMain,
+                h1: ZenTheme.headingPage,
+                h2: ZenTheme.headingSection,
                 blockquote: ZenTheme.bodyMain.copyWith(
                   color: ZenTheme.textMuted,
                   fontStyle: FontStyle.italic,
@@ -572,7 +650,7 @@ class _NotebookPreview extends StatelessWidget {
                 code: ZenTheme.bodyMain.copyWith(
                   backgroundColor: ZenTheme.backgroundWarm,
                   fontFamily: 'monospace',
-                  fontSize: 14,
+                  fontSize: 12,
                 ),
                 codeblockDecoration: BoxDecoration(
                   color: ZenTheme.backgroundWarm,
@@ -614,9 +692,9 @@ class _TagFilterBar extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(
         ZenTheme.spaceXl,
-        ZenTheme.spaceLg,
+        ZenTheme.spaceMd,
         ZenTheme.spaceXl,
-        ZenTheme.spaceLg,
+        ZenTheme.spaceMd,
       ),
       decoration: const BoxDecoration(
         color: ZenTheme.backgroundMuted,
@@ -850,7 +928,7 @@ class _TagFilterChip extends StatelessWidget {
         selected: isSelected,
         onSelected: (_) => onTap(),
         backgroundColor: ZenTheme.backgroundWarm,
-        selectedColor: ZenTheme.accentMatcha,
+        selectedColor: ZenTheme.accentGreen,
         side: BorderSide(
           color: isSelected ? ZenTheme.accentMatcha : ZenTheme.borderSage,
         ),
@@ -1059,20 +1137,17 @@ class _NoteListTile extends StatelessWidget {
         opacity: note.isArchived ? 0.62 : 1,
         child: Container(
           padding: const EdgeInsets.symmetric(
-            horizontal: ZenTheme.spaceXxl,
-            vertical: ZenTheme.spaceXl,
+            horizontal: ZenTheme.spaceXl,
+            vertical: ZenTheme.spaceMd,
           ),
           decoration: BoxDecoration(
             color: isSelected
                 ? ZenTheme.backgroundMuted
                 : ZenTheme.backgroundCard,
             border: Border(
-              left: BorderSide(
-                color: isSelected
-                    ? ZenTheme.accentMatcha
-                    : ZenTheme.borderSubtle,
-                width: isSelected ? 3 : 1,
-              ),
+              left: isSelected
+                  ? const BorderSide(color: ZenTheme.accentMatcha, width: 3)
+                  : BorderSide.none,
               bottom: const BorderSide(color: ZenTheme.borderSubtle),
             ),
           ),
@@ -1136,14 +1211,14 @@ class _NoteListTile extends StatelessWidget {
                 const SizedBox(height: ZenTheme.spaceXs),
                 Text('\u5df2\u5f52\u6863', style: ZenTheme.labelMedium),
               ],
-              const SizedBox(height: ZenTheme.spaceSm),
+              const SizedBox(height: ZenTheme.spaceXs),
               Text(
                 previewText.isEmpty ? '\u65e0\u6b63\u6587' : previewText,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: ZenTheme.labelMedium.copyWith(height: 1.4),
               ),
-              const SizedBox(height: ZenTheme.spaceMd),
+              const SizedBox(height: ZenTheme.spaceSm),
               Row(
                 children: [
                   if (note.tags.isNotEmpty)
@@ -1209,8 +1284,8 @@ class _EmptyState extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 48, color: ZenTheme.textCompleted),
-          const SizedBox(height: ZenTheme.spaceXl),
+          Icon(icon, size: 40, color: ZenTheme.textCompleted),
+          const SizedBox(height: ZenTheme.spaceLg),
           Text(message, style: ZenTheme.emptyState),
           const SizedBox(height: ZenTheme.spaceXs),
           Text(detail, style: ZenTheme.emptyStateSub),

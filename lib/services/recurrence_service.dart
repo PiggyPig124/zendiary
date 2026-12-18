@@ -23,8 +23,9 @@ class RecurrenceService {
   static List<RecurrenceOccurrence> occurrencesBetween(
     ReminderRule rule,
     DateTime from,
-    DateTime to,
-  ) {
+    DateTime to, {
+    bool includeCompleted = false,
+  }) {
     final anchor = rule.anchorTime;
     if (!rule.isActive || anchor == null || to.isBefore(from)) return const [];
 
@@ -62,7 +63,9 @@ class RecurrenceService {
         anchor.second,
       );
       final recurrenceOverride = _overrideFor(rule, day);
-      if (recurrenceOverride?.isCompleted == true) continue;
+      if (!includeCompleted && recurrenceOverride?.isCompleted == true) {
+        continue;
+      }
       final scheduled = _applyTimeOverride(original, recurrenceOverride);
       if (!scheduled.isBefore(from) && !scheduled.isAfter(to)) {
         occurrences.add(
@@ -77,7 +80,7 @@ class RecurrenceService {
 
     // 单次改期可能把原发生时间移出扫描窗口，因此单独补入窗口内的覆盖。
     for (final recurrenceOverride in rule.overrides) {
-      if (recurrenceOverride.isCompleted ||
+      if ((!includeCompleted && recurrenceOverride.isCompleted) ||
           recurrenceOverride.newTime == null) {
         continue;
       }
@@ -270,7 +273,8 @@ class RecurrenceService {
     // scheduleDay is the compact v2 representation used by captures and the
     // manual routine editor. Keep supporting the richer byMonthDay list when
     // it exists, while allowing older rules to honor scheduleDay directly.
-    final monthDays = rule.byMonthDay ??
+    final monthDays =
+        rule.byMonthDay ??
         (rule.scheduleDay == null ? [anchor.day] : [rule.scheduleDay!]);
     final lastDay = DateTime(day.year, day.month + 1, 0).day;
     return monthDays.map((value) => value.clamp(1, lastDay)).contains(day.day);

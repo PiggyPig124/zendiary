@@ -4,6 +4,7 @@ import '../../models/reminder_rule.dart';
 import '../../models/todo_task.dart';
 import '../../models/unified_item.dart';
 import '../../providers/reminder_rule_provider.dart';
+import '../../services/event_overlap_service.dart';
 import '../../services/planner_service.dart';
 import '../../services/recurrence_service.dart';
 
@@ -194,7 +195,7 @@ TimelineDaySummary buildTimelineDaySummary({
                 !isRoutineTodo(todo.id, rules ?? []) &&
                 !_isSyncedFromTimelineEvent(todo, eventSourceIds) &&
                 _isActionTodoVisibleOnDay(todo, day, now) &&
-                _matchesFloatingTodoPolicy(todo, floatingTodoPolicy) &&
+                _matchesFloatingTodoPolicy(todo, day, floatingTodoPolicy) &&
                 _matchesPriorityFilter(todo, actionPriorityFilter),
           )
           .toList()
@@ -225,11 +226,7 @@ TimelineDaySummary buildTimelineDaySummary({
       return TimelineDayItem(
         type: TimelineDayItemType.event,
         id: entry.id,
-        title: compactItemTitle(
-          entry.content.trim().isNotEmpty
-              ? entry.content
-              : entry.aiSummary ?? '',
-        ),
+        title: eventDisplayTitle(entry),
         time: entry.sortTime,
         endTime: entry.endTime,
         meta: entry.location,
@@ -245,23 +242,33 @@ TimelineDaySummary buildTimelineDaySummary({
         title: todo.title,
         time: todo.deadline,
         meta: 'deadline',
+        isCompleted: todo.isCompleted,
       ),
     ),
     ...actionTodos.map((todo) {
       final missed =
           isSameDay(day, now) && shouldSurfaceMissedScheduledTodo(todo, now);
+      final opensToday = todo.opensAt != null && isSameDay(todo.opensAt!, day);
+      final isOpenWindow = _isTimedTodoOpenOnDay(todo, day);
       return TimelineDayItem(
         type: TimelineDayItemType.todo,
         id: todo.id,
         title: todo.title,
         // A missed plan is shown as a carryover, not with yesterday's clock
         // time rendered as if it belonged to today.
-        time: missed ? null : todo.scheduledAt ?? todo.deadline,
+        time: missed
+            ? null
+            : todo.scheduledAt ?? (opensToday ? todo.opensAt : null),
         meta: missed
             ? 'missed'
+            : opensToday
+            ? 'opens'
+            : isOpenWindow
+            ? 'active'
             : todo.scheduledAt == null
             ? 'today'
             : 'scheduled',
+        isCompleted: todo.isCompleted,
       );
     }),
   ];
@@ -301,10 +308,26 @@ WeekTimelineSummary buildWeekTimelineSummary({
     ),
   );
 
+  // A weekly card represents the complete interval for each calendar day.
+  // The day builder intentionally selects events by their start date, so add
+  // a display-only copy of a real event that is still running after midnight.
+  // Keep this separate from recurrence projection: the source event remains
+  // the same object and recurring occurrences continue to be deduped by the
+  // existing per-day summary logic.
+  final daysWithCrossDayEvents = rawDays
+      .map(
+        (summary) => mergeTimelineCrossDayEvents(
+          summary,
+          events: events,
+          rules: rules ?? const [],
+        ),
+      )
+      .toList();
+
   // Collect all items across all days for spanning boundary marking
   final allItems = <TimelineDayItem>[];
   final dayItemCounts = <int>[];
-  for (final day in rawDays) {
+  for (final day in daysWithCrossDayEvents) {
     dayItemCounts.add(day.items.length);
     allItems.addAll(day.items);
   }
@@ -321,18 +344,148 @@ WeekTimelineSummary buildWeekTimelineSummary({
     offset += count;
     days.add(
       TimelineDaySummary(
-        day: rawDays[i].day,
-        events: rawDays[i].events,
-        deadlineTodos: rawDays[i].deadlineTodos,
-        actionTodos: rawDays[i].actionTodos,
+        day: daysWithCrossDayEvents[i].day,
+        events: daysWithCrossDayEvents[i].events,
+        deadlineTodos: daysWithCrossDayEvents[i].deadlineTodos,
+        actionTodos: daysWithCrossDayEvents[i].actionTodos,
         items: dayItems,
-        completedTodos: rawDays[i].completedTodos,
+        completedTodos: daysWithCrossDayEvents[i].completedTodos,
       ),
     );
   }
 
   return WeekTimelineSummary(weekStart: weekStart, days: days);
 }
+
+/// Adds a display-only copy of a real event that is still running on the
+/// following calendar day. The source event remains owned by its start day;
+/// this only lets a weekly card show the interval where it is actually
+/// visible.
+TimelineDaySummary mergeTimelineCrossDayEvents(
+  TimelineDaySummary summary, {
+  required List<DiaryEntry> events,
+  required List<ReminderRule> rules,
+}) {
+  final existingKeys = summary.events.map(_timelineEventKey).toSet();
+  final additions = <DiaryEntry>[];
+
+  void addIfOvernight(DiaryEntry entry) {
+    if (!entry.isTimelineVisible) return;
+
+    // A source whose effective start is on this day is already handled by
+    // the normal day summary or by a recurrence projection. Only carry an
+    // interval across the boundary.
+    if (isSameDay(entry.sortTime, summary.day)) return;
+    if (eventsOverlappingDay([entry], summary.day).isEmpty) return;
+
+    final key = _timelineEventKey(entry);
+    if (!existingKeys.add(key)) return;
+    additions.add(entry);
+  }
+
+  for (final source in events) {
+    final sourceRule = _resolveEventRule(source, events, rules);
+    if (sourceRule != null &&
+        sourceRule.skipDates.any((date) => isSameDay(date, source.sortTime))) {
+      // A skipped recurring occurrence must not reappear merely because its
+      // original interval reaches into the next day.
+      continue;
+    }
+    final entry = _applyTimelineEventOverride(source, events, rules);
+    addIfOvernight(entry);
+  }
+
+  // The source event may start before this week. Include the previous
+  // calendar day's recurring projection so a Sunday night class is visible
+  // in Monday's card when Monday is the first day of the week.
+  final previousDay = DateTime(
+    summary.day.year,
+    summary.day.month,
+    summary.day.day - 1,
+  );
+  for (final projected in projectRecurringEvents(
+    day: previousDay,
+    events: events,
+    rules: rules,
+  )) {
+    addIfOvernight(projected);
+  }
+
+  if (additions.isEmpty) return summary;
+  additions.sort((left, right) {
+    final byTime = left.sortTime.compareTo(right.sortTime);
+    return byTime != 0 ? byTime : left.id.compareTo(right.id);
+  });
+
+  final mergedEvents = [...summary.events, ...additions]
+    ..sort((left, right) {
+      final byTime = left.sortTime.compareTo(right.sortTime);
+      return byTime != 0 ? byTime : left.id.compareTo(right.id);
+    });
+  final eventItems = mergedEvents
+      .map(
+        (entry) => _timelineEventItem(entry, allEvents: events, rules: rules),
+      )
+      .toList();
+  final nonEventItems = summary.items.skip(summary.events.length);
+
+  return TimelineDaySummary(
+    day: summary.day,
+    events: mergedEvents,
+    deadlineTodos: summary.deadlineTodos,
+    actionTodos: summary.actionTodos,
+    items: [...eventItems, ...nonEventItems],
+    completedTodos: summary.completedTodos,
+  );
+}
+
+DiaryEntry _applyTimelineEventOverride(
+  DiaryEntry entry,
+  List<DiaryEntry> allEvents,
+  List<ReminderRule> rules,
+) {
+  final rule = _resolveEventRule(entry, allEvents, rules);
+  if (rule == null) return entry;
+  for (final override in rule.overrides) {
+    if (isSameDay(override.originalDate, entry.sortTime)) {
+      return _applyOverride(entry, override);
+    }
+  }
+  return entry;
+}
+
+TimelineDayItem _timelineEventItem(
+  DiaryEntry entry, {
+  required List<DiaryEntry> allEvents,
+  required List<ReminderRule> rules,
+}) {
+  final rule = _resolveEventRule(entry, allEvents, rules);
+  final projectionDate = rule == null
+      ? null
+      : lastProjectionDay(
+          rule,
+          DateTime(
+            entry.sortTime.year,
+            entry.sortTime.month,
+            entry.sortTime.day,
+          ),
+          rule.anchorTime ?? entry.sortTime,
+        );
+  return TimelineDayItem(
+    type: TimelineDayItemType.event,
+    id: entry.id,
+    title: eventDisplayTitle(entry),
+    time: entry.sortTime,
+    endTime: entry.endTime,
+    meta: entry.location,
+    isCompleted: entry.isCompleted,
+    ruleId: rule?.id,
+    projectionDate: projectionDate,
+  );
+}
+
+String _timelineEventKey(DiaryEntry entry) =>
+    '${entry.id}|${entry.sortTime.toIso8601String()}';
 
 int Function(TodoTask a, TodoTask b) _compareTodosForDay(DateTime day) {
   return (a, b) {
@@ -388,9 +541,13 @@ bool _matchesPriorityFilter(TodoTask todo, List<String>? priorityFilter) {
   return priorityFilter == null || priorityFilter.contains(todo.priority);
 }
 
-/// A future-deadline todo is not today's action until it is explicitly
-/// scheduled for today. Floating todos without a deadline remain eligible for
-/// the caller's "later" or backlog treatment.
+/// A timed todo is actionable on every calendar day from its opening through
+/// its deadline. The deadline day is removed earlier by [deadlineIds], so the
+/// same task never appears twice on that day.
+///
+/// Other future-deadline todos still need an explicit plan before they appear
+/// as daily actions. Floating todos without a deadline remain eligible for the
+/// caller's "later" or backlog treatment.
 bool _isActionTodoVisibleOnDay(TodoTask todo, DateTime day, DateTime now) {
   final scheduledAt = todo.scheduledAt;
   if (scheduledAt != null) {
@@ -400,18 +557,41 @@ bool _isActionTodoVisibleOnDay(TodoTask todo, DateTime day, DateTime now) {
     // path, preventing duplicate rows.
     return isSameDay(day, now) && shouldSurfaceMissedScheduledTodo(todo, now);
   }
+  if (_isTimedTodoOpenOnDay(todo, day)) return true;
   return todo.deadline == null;
+}
+
+bool _isTimedTodoOpenOnDay(TodoTask todo, DateTime day) {
+  if (todo.taskKind != TaskKind.timed ||
+      todo.opensAt == null ||
+      todo.deadline == null) {
+    return false;
+  }
+  final targetDay = DateTime(day.year, day.month, day.day);
+  final openingDay = DateTime(
+    todo.opensAt!.year,
+    todo.opensAt!.month,
+    todo.opensAt!.day,
+  );
+  final deadlineDay = DateTime(
+    todo.deadline!.year,
+    todo.deadline!.month,
+    todo.deadline!.day,
+  );
+  return !targetDay.isBefore(openingDay) && !targetDay.isAfter(deadlineDay);
 }
 
 bool _matchesFloatingTodoPolicy(
   TodoTask todo,
+  DateTime day,
   TimelineFloatingTodoPolicy policy,
 ) {
   return switch (policy) {
     TimelineFloatingTodoPolicy.include => true,
     // A task explicitly placed on a day is no longer floating and should be
     // visible in the weekly board. Unscheduled tasks remain in the strip.
-    TimelineFloatingTodoPolicy.exclude => todo.scheduledAt != null,
+    TimelineFloatingTodoPolicy.exclude =>
+      todo.scheduledAt != null || _isTimedTodoOpenOnDay(todo, day),
   };
 }
 
@@ -442,6 +622,7 @@ ReminderRule? _resolveEventRule(
   if (entry.category != 'event') return null;
   for (final rule in rules) {
     if (rule.isActive &&
+        !rule.isCustomReminder &&
         rule.targetType == 'event' &&
         rule.targetId == entry.id &&
         rule.scheduleType != 'once' &&
@@ -468,6 +649,7 @@ List<DiaryEntry> projectRecurringEvents({
   final ruleByTargetId = <String, ReminderRule>{};
   for (final rule in rules) {
     if (rule.isActive &&
+        !rule.isCustomReminder &&
         rule.targetType == 'event' &&
         rule.targetId != null &&
         rule.scheduleType != 'once' &&
@@ -500,6 +682,11 @@ List<DiaryEntry> projectRecurringEvents({
         rule,
         dayStart,
         dayEnd,
+        // The timeline is also the day's record. A completed recurring class
+        // stays visible with its checkbox and strike-through, just like a
+        // completed one-off event. Notification/focus callers keep the
+        // default behavior and omit completed occurrences.
+        includeCompleted: true,
       );
       for (final occurrence in occurrences) {
         var projectedEntry = _projectEntry(entry, occurrence.scheduledTime);

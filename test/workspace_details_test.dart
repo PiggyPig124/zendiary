@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:zendiary/core/theme/zen_theme.dart';
 import 'package:zendiary/models/diary_entry.dart';
@@ -11,10 +12,173 @@ import 'package:zendiary/providers/app_providers.dart';
 import 'package:zendiary/providers/reminder_rule_provider.dart';
 import 'package:zendiary/services/system_notification_service.dart';
 import 'package:zendiary/services/unified_item_service.dart';
+import 'package:zendiary/services/workspace_action_service.dart';
+import 'package:zendiary/models/change_record.dart';
 import 'package:zendiary/views/workspace/workspace_views.dart';
+import 'package:zendiary/views/reminder/reminder_editor.dart';
+
+class _SnoozeDetailsAdapter implements NotificationSchedulingAdapter {
+  String? payload;
+  @override
+  Future<void> cancel(int id) async {}
+  @override
+  Future<void> show({
+    required int id,
+    required String title,
+    required String body,
+    String? payload,
+  }) async {}
+  @override
+  Future<void> schedule({
+    required int id,
+    required String title,
+    required String body,
+    required DateTime triggerAt,
+    String? payload,
+  }) async {
+    this.payload = payload;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  Future<void> expandMore(WidgetTester tester) async {
+    await tester.ensureVisible(find.text('更多信息'));
+    await tester.tap(find.text('更多信息'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'todo details shows primary fields upfront and collapses secondary sections under 更多信息',
+    (tester) async {
+      final todo = TodoTask(
+        id: 'primary-detail-todo',
+        title: '[CS2310] Lab 3',
+        createdAt: DateTime(2026, 12, 1),
+        opensAt: DateTime(2026, 12, 10, 9),
+        deadline: DateTime(2026, 12, 20, 23, 59),
+        subNotes: const ['携带实验报告模板'],
+        context: const TaskContext(
+          course: 'CS2310',
+          progress: '完成第 1 部分',
+          sourceNote: 'Canvas 周三通知',
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            allEntriesProvider.overrideWith(
+              () => _DetailsDiaryNotifier(const []),
+            ),
+            todoListProvider.overrideWith(() => _DetailsTodoNotifier([todo])),
+            reminderRuleProvider.overrideWith(_DetailsRuleNotifier.new),
+          ],
+          child: MaterialApp(
+            theme: ZenTheme.lightTheme,
+            home: Consumer(
+              builder: (context, ref, _) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    onPressed: () => showUnifiedItemDetails(
+                      context,
+                      ref,
+                      unifiedTodoItem(todo, DateTime(2026, 12, 14, 10)),
+                    ),
+                    child: const Text('打开简化详情'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开简化详情'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('[CS2310] Lab 3'), findsOneWidget);
+      expect(find.text('CS2310'), findsOneWidget);
+      expect(find.textContaining('开放'), findsOneWidget);
+      expect(find.textContaining('截止'), findsOneWidget);
+      expect(find.text('完成待办'), findsOneWidget);
+      expect(find.text('进度与材料'), findsOneWidget);
+      expect(find.textContaining('完成第 1 部分'), findsOneWidget);
+
+      expect(find.text('更多信息'), findsOneWidget);
+      expect(find.text('来源与核查'), findsNothing);
+      expect(find.text('编辑内容'), findsNothing);
+      expect(find.text('• 携带实验报告模板'), findsNothing);
+
+      await expandMore(tester);
+      expect(find.text('来源与核查'), findsOneWidget);
+      expect(find.text('编辑内容'), findsOneWidget);
+      expect(find.text('• 携带实验报告模板'), findsOneWidget);
+    },
+  );
+
+  testWidgets('snoozing an opening notification preserves its role and time', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final adapter = _SnoozeDetailsAdapter();
+    SystemNotificationService.debugUseSchedulingAdapter(adapter);
+    final opening = DateTime.now().add(const Duration(hours: 1));
+    final todo = TodoTask(
+      id: 'opening-detail',
+      title: 'Quiz',
+      createdAt: DateTime.now(),
+      opensAt: opening,
+      deadline: opening.add(const Duration(days: 1)),
+    );
+    final rule = ReminderRule(
+      id: 'opening-detail-rule',
+      title: 'Quiz开放',
+      targetType: 'todo',
+      targetId: todo.id,
+      anchorTime: opening,
+      note: '开放提醒',
+    );
+    final payload = SystemNotificationService.occurrencePayload(
+      rule.id,
+      opening,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          allEntriesProvider.overrideWith(() => _DetailsDiaryNotifier([])),
+          todoListProvider.overrideWith(() => _DetailsTodoNotifier([todo])),
+          reminderRuleProvider.overrideWith(
+            () => _SingleDetailsRuleNotifier(rule),
+          ),
+        ],
+        child: MaterialApp(
+          theme: ZenTheme.lightTheme,
+          home: Consumer(
+            builder: (context, ref, _) => Scaffold(
+              body: TextButton(
+                onPressed: () => showUnifiedItemDetails(
+                  context,
+                  ref,
+                  unifiedTodoItem(todo, DateTime.now()),
+                  fromNotification: true,
+                  notificationPayload: payload,
+                ),
+                child: const Text('打开开放提醒'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开开放提醒'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('稍后 15 分钟'));
+    await tester.tap(find.text('稍后 15 分钟'));
+    await tester.pumpAndSettle();
+    expect(adapter.payload, payload);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'timeline notification detail offers snooze for a portable fallback event',
@@ -171,8 +335,71 @@ void main() {
     await tester.tap(find.text('打开摘要事件详情'));
     await tester.pumpAndSettle();
     expect(find.text('学习小组 · 图书馆'), findsOneWidget);
+    await expandMore(tester);
     expect(find.text('原文'), findsOneWidget);
     expect(find.text(event.content), findsOneWidget);
+  });
+
+  testWidgets('event details expose linked reminder time and switch', (
+    tester,
+  ) async {
+    final event = DiaryEntry(
+      id: 'linked-reminder-event',
+      content: 'Hall Welcoming Party',
+      timestamp: DateTime(2026, 9, 7, 12),
+      category: 'event',
+      eventTime: DateTime(2026, 9, 9, 19),
+      durationMinutes: 120,
+    );
+    final reminder = ReminderRule(
+      id: 'linked-reminder-rule',
+      title: event.content,
+      targetType: 'event',
+      targetId: event.id,
+      anchorTime: event.eventTime,
+      advanceMinutes: const [30, 10],
+    );
+    final ruleNotifier = _InteractiveDetailsRuleNotifier(reminder);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          allEntriesProvider.overrideWith(() => _DetailsDiaryNotifier([event])),
+          todoListProvider.overrideWith(() => _DetailsTodoNotifier(const [])),
+          reminderRuleProvider.overrideWith(() => ruleNotifier),
+          workspaceActionServiceProvider.overrideWith(
+            _DetailsWorkspaceActions.new,
+          ),
+        ],
+        child: MaterialApp(
+          theme: ZenTheme.lightTheme,
+          home: Consumer(
+            builder: (context, ref, _) => Scaffold(
+              body: TextButton(
+                onPressed: () => showUnifiedItemDetails(
+                  context,
+                  ref,
+                  unifiedEventItem(event),
+                ),
+                child: const Text('打开绑定提醒事件'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('打开绑定提醒事件'));
+    await tester.pumpAndSettle();
+    await expandMore(tester);
+    expect(find.text('提醒'), findsOneWidget);
+    expect(find.textContaining('18:30'), findsOneWidget);
+    expect(find.text('再加一次提醒'), findsOneWidget);
+    expect(find.byTooltip('提醒操作'), findsOneWidget);
+
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    expect(ruleNotifier.state.single.isActive, isFalse);
   });
 
   testWidgets('standalone reminder details can edit the shared rule', (
@@ -274,6 +501,7 @@ void main() {
 
     await tester.tap(find.text('打开重复提醒详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
     expect(find.text('跳过本次提醒'), findsOneWidget);
     await tester.tap(find.text('跳过本次提醒'));
     await tester.pumpAndSettle();
@@ -326,11 +554,13 @@ void main() {
 
     await tester.tap(find.text('打开待办详情'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('设置提醒'));
+    await expandMore(tester);
+    await tester.ensureVisible(find.text('添加提醒'));
+    await tester.tap(find.text('添加提醒'));
     await tester.pumpAndSettle();
 
     expect(find.text('提前提醒'), findsOneWidget);
-    expect(find.text('到点'), findsOneWidget);
+    expect(find.text('到点'), findsAtLeastNWidgets(1));
     expect(find.text('5 分钟'), findsOneWidget);
     expect(find.text('15 分钟'), findsOneWidget);
     expect(find.text('1 小时'), findsOneWidget);
@@ -383,6 +613,8 @@ void main() {
 
     await tester.tap(find.text('打开延期详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
+    await tester.ensureVisible(find.text('移到明天同一时间'));
     expect(find.text('移到明天同一时间'), findsOneWidget);
     await tester.tap(find.text('移到明天同一时间'));
     await tester.pumpAndSettle();
@@ -431,18 +663,82 @@ void main() {
 
     await tester.tap(find.text('打开截止提醒详情'));
     await tester.pumpAndSettle();
-    expect(find.text('设置截止提醒'), findsOneWidget);
-    await tester.tap(find.text('设置截止提醒'));
+    await expandMore(tester);
+    expect(find.text('添加提醒'), findsOneWidget);
+    await tester.ensureVisible(find.text('添加提醒'));
+    await tester.tap(find.text('添加提醒'));
     await tester.pumpAndSettle();
-    expect(find.text('截止提醒'), findsOneWidget);
+    expect(find.byType(ReminderEditor), findsOneWidget);
+    expect(find.text('提醒内容'), findsOneWidget);
     expect(find.text('1 天'), findsOneWidget);
-    expect(find.text('3 小时'), findsOneWidget);
+    expect(find.text('自定义提前分钟数'), findsOneWidget);
     expect(find.text('15 分钟'), findsOneWidget);
   });
 
-  testWidgets('todo details exposes the priority used by Today suggestions', (
-    tester,
-  ) async {
+  testWidgets(
+    'todo details keeps opening reminder separate from deadline reminder',
+    (tester) async {
+      final opening = DateTime(2026, 9, 18, 21);
+      final todo = TodoTask(
+        id: 'opening-detail-todo',
+        title: '完成 Quiz 2',
+        createdAt: DateTime(2026, 9, 3, 8),
+        opensAt: opening,
+        deadline: DateTime(2026, 9, 20, 21),
+      );
+      final openingRule = ReminderRule(
+        id: 'opening-detail-rule',
+        title: todo.title,
+        targetType: 'todo',
+        targetId: todo.id,
+        anchorTime: opening,
+        advanceMinutes: const [0],
+        note: '开放提醒',
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            allEntriesProvider.overrideWith(
+              () => _DetailsDiaryNotifier(const []),
+            ),
+            todoListProvider.overrideWith(() => _DetailsTodoNotifier([todo])),
+            reminderRuleProvider.overrideWith(
+              () => _SingleDetailsRuleNotifier(openingRule),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ZenTheme.lightTheme,
+            home: Consumer(
+              builder: (context, ref, _) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    onPressed: () => showUnifiedItemDetails(
+                      context,
+                      ref,
+                      unifiedTodoItem(todo, DateTime(2026, 9, 3, 10)),
+                    ),
+                    child: const Text('打开开放提醒详情'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开开放提醒详情'));
+      await tester.pumpAndSettle();
+      await expandMore(tester);
+      expect(find.text('开放提醒'), findsOneWidget);
+      expect(find.text('再加一次提醒'), findsOneWidget);
+      expect(find.text('21:00（到点）'), findsOneWidget);
+      expect(find.text('单次 · 到点 · 已启用'), findsOneWidget);
+      expect(find.byType(Switch), findsOneWidget);
+    },
+  );
+
+  testWidgets('todo details exposes its priority', (tester) async {
     final todo = TodoTask(
       id: 'priority-detail-todo',
       title: '准备考试',
@@ -480,6 +776,7 @@ void main() {
 
     await tester.tap(find.text('打开优先级详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
     expect(find.text('优先级 · 普通'), findsOneWidget);
     await tester.tap(find.text('优先级 · 普通'));
     await tester.pumpAndSettle();
@@ -530,6 +827,8 @@ void main() {
 
     await tester.tap(find.text('打开内容详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
+    await tester.ensureVisible(find.text('编辑内容'));
     await tester.tap(find.text('编辑内容'));
     await tester.pumpAndSettle();
     final fields = find.byType(TextField);
@@ -592,7 +891,9 @@ void main() {
 
     await tester.tap(find.text('打开例行详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
     expect(find.text('跳过今天'), findsOneWidget);
+    await tester.ensureVisible(find.text('跳过今天'));
     await tester.tap(find.text('跳过今天'));
     await tester.pumpAndSettle();
     expect(find.textContaining('已跳过今天的例行事项'), findsOneWidget);
@@ -638,6 +939,7 @@ void main() {
 
     await tester.tap(find.text('打开转换详情'));
     await tester.pumpAndSettle();
+    await expandMore(tester);
     expect(find.text('转换类型'), findsOneWidget);
     await tester.ensureVisible(find.text('转换类型'));
     await tester.tap(find.text('转换类型'));
@@ -646,6 +948,26 @@ void main() {
     expect(find.text('转为事件'), findsOneWidget);
     expect(find.text('原事项会先归档；新事项创建成功后可随时撤销。'), findsOneWidget);
   });
+}
+
+class _DetailsWorkspaceActions extends WorkspaceActionService {
+  _DetailsWorkspaceActions(super.ref);
+
+  @override
+  Future<Map<String, dynamic>> execute(
+    String name,
+    Map<String, dynamic> args, {
+    ChangeSource source = ChangeSource.appAi,
+  }) async {
+    expect(name, 'update_reminder');
+    expect(args['status'], 'paused');
+    final rule = ref.read(reminderRuleProvider).single;
+    expect(args['id'], rule.id);
+    ref
+        .read(reminderRuleProvider.notifier)
+        .updateRule(rule.copyWith(status: 'paused'));
+    return {'ok': true, 'summary': '提醒已暂停'};
+  }
 }
 
 class _DetailsDiaryNotifier extends DiaryNotifier {

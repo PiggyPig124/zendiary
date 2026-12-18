@@ -12,6 +12,7 @@ import 'package:zendiary/models/todo_task.dart';
 import 'package:zendiary/models/unified_item.dart';
 import 'package:zendiary/views/workspace/workspace_views.dart';
 import 'package:zendiary/views/notebook/notebook_view.dart';
+import 'package:zendiary/views/navigation_state.dart';
 
 void main() {
   group('NotebookView', () {
@@ -53,6 +54,124 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('全部笔记'), findsOneWidget);
+    });
+
+    testWidgets('autosaves edited content while the note remains open', (
+      tester,
+    ) async {
+      final note = NotebookEntry(title: '自动保存', content: '旧正文');
+      await tester.pumpWidget(_buildNotebook([note]));
+      await tester.tap(find.text(note.title));
+      await tester.pump();
+
+      await tester.enterText(find.byType(TextField).last, '已自动保存的正文');
+      await tester.pump(const Duration(seconds: 2));
+
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(NotebookView)),
+      );
+      expect(container.read(notebookListProvider).single.content, '已自动保存的正文');
+    });
+
+    testWidgets(
+      'a clean selected editor refreshes incoming content without writing the stale version back',
+      (tester) async {
+        final note = NotebookEntry(id: 'synced', title: '同步正文', content: '旧正文');
+        await tester.pumpWidget(_buildNotebook([note]));
+        await tester.tap(find.text(note.title));
+        await tester.pump();
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(NotebookView)),
+        );
+        container
+            .read(notebookListProvider.notifier)
+            .updateNote(note.copyWith(content: '另一台设备的新正文'));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          tester
+              .widget<TextField>(find.byType(TextField).last)
+              .controller!
+              .text,
+          '另一台设备的新正文',
+        );
+        await tester.pump(const Duration(seconds: 3));
+        expect(
+          container.read(notebookListProvider).single.content,
+          '另一台设备的新正文',
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'dirty editor preserves user text and keeps updated metadata on save',
+      (tester) async {
+        final note = NotebookEntry(id: 'dirty', title: '本机编辑', content: '原正文');
+        await tester.pumpWidget(_buildNotebook([note]));
+        await tester.tap(find.text(note.title));
+        await tester.pump();
+        await tester.enterText(find.byType(TextField).last, '尚在输入的正文');
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(NotebookView)),
+        );
+        container
+            .read(notebookListProvider.notifier)
+            .updateNote(note.copyWith(tags: ['另一台设备的标签']));
+        await tester.pump();
+        expect(
+          tester
+              .widget<TextField>(find.byType(TextField).last)
+              .controller!
+              .text,
+          '尚在输入的正文',
+        );
+        await tester.pump(const Duration(seconds: 2));
+        expect(container.read(notebookListProvider).single.content, '尚在输入的正文');
+        expect(container.read(notebookListProvider).single.tags, ['另一台设备的标签']);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets('saves dirty content when leaving the notes tab', (
+      tester,
+    ) async {
+      final note = NotebookEntry(title: '离开保存', content: '旧正文');
+      await tester.pumpWidget(_buildNotebook([note]));
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(NotebookView)),
+      );
+      container.read(navIndexProvider.notifier).setIndex(navIndexNotes);
+      await tester.pump();
+
+      await tester.tap(find.text(note.title));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField).last, '离开前已保存');
+
+      container.read(navIndexProvider.notifier).setIndex(navIndexToday);
+      await tester.pump();
+
+      expect(container.read(notebookListProvider).single.content, '离开前已保存');
+    });
+
+    testWidgets('saves dirty content before returning to all notes on mobile', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final note = NotebookEntry(title: '移动返回', content: '旧正文');
+      await tester.pumpWidget(_buildNotebook([note]));
+      await tester.tap(find.text(note.title));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField).last, '手机返回前已保存');
+
+      await tester.tap(find.text('全部笔记'));
+      await tester.pump();
+
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(NotebookView)),
+      );
+      expect(container.read(notebookListProvider).single.content, '手机返回前已保存');
     });
 
     testWidgets('unified note details shows the body and an open-note action', (

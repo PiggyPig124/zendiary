@@ -88,12 +88,28 @@ class TodayFocusService {
     }
 
     for (final todo in todos) {
-      if (!_isEligibleTodo(todo, now: now, rules: allRules)) continue;
-      final start = todo.scheduledAt!;
+      final routine = _routineRuleFor(todo.id, allRules);
+      // A recurring rule is the source of truth for today's projection. The
+      // TodoTask timestamp is only the historical/base plan and can otherwise
+      // make a daily task point at yesterday (or appear twice after a move).
+      final occurrence = routine == null
+          ? null
+          : RecurrenceService.occurrenceOn(routine, todayStart);
+      if (routine != null && occurrence == null) continue;
+      final start = occurrence?.scheduledTime ?? todo.scheduledAt;
+      if (start == null) continue;
+      if (!_isEligibleTodo(
+        todo,
+        now: now,
+        rules: allRules,
+        projectedScheduledAt: start,
+      )) {
+        continue;
+      }
       final end = start.add(Duration(minutes: todoPlanningMinutes(todo)));
       _classify(
         TodayFocusItem(
-          item: unifiedTodoItem(todo, now),
+          item: unifiedTodoItem(todo, now, scheduledAtOverride: start),
           startAt: start,
           endAt: end,
           warning: todoScheduleDeadlineWarning(todo),
@@ -123,8 +139,9 @@ class TodayFocusService {
     TodoTask todo, {
     required DateTime now,
     required Iterable<ReminderRule> rules,
+    DateTime? projectedScheduledAt,
   }) {
-    final scheduledAt = todo.scheduledAt;
+    final scheduledAt = projectedScheduledAt ?? todo.scheduledAt;
     if (scheduledAt == null ||
         todo.isCompleted ||
         todo.isArchived ||
@@ -160,6 +177,7 @@ class TodayFocusService {
   ) {
     for (final rule in rules) {
       if (rule.isActive &&
+          !rule.isCustomReminder &&
           rule.targetType == 'todo' &&
           rule.targetId == todoId &&
           _recurringScheduleTypes.contains(rule.scheduleType)) {
@@ -242,6 +260,7 @@ class TodayFocusService {
         .where(
           (rule) =>
               rule.isActive &&
+              !rule.isCustomReminder &&
               rule.targetType == 'event' &&
               rule.targetId != null &&
               _recurringScheduleTypes.contains(rule.scheduleType),
@@ -254,6 +273,7 @@ class TodayFocusService {
     // this gives it precedence over the unchanged source row below.
     for (final rule in rules) {
       if (!rule.isActive ||
+          rule.isCustomReminder ||
           rule.targetType != 'event' ||
           rule.targetId == null ||
           !_recurringScheduleTypes.contains(rule.scheduleType)) {

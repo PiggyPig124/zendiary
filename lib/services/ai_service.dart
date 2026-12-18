@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -28,11 +29,24 @@ class _LocalRecurrenceCue {
 
 class AIService {
   static const String _settingsKey = 'ai_settings';
+  static final RegExp _explicitReminderCue = RegExp(r'提醒|别忘(?:了)?|记得|叫我|通知');
+  // These words make the clock a planning request. Keep this list focused:
+  // "提前 15 分钟提醒" is a reminder lead time, not a work-slot request.
+  static final RegExp _explicitPlanningCue = RegExp(
+    r'安排|计划|排期|排到|排在|排进(?:日程|计划)?|加入(?:日程|计划)|'
+    r'列入(?:日程|计划)|规划|预留|占用|预约|定在|改到|改在|改为|'
+    r'调整\s*(?:排期|计划|安排|日程)|重新安排|改期|换到|推迟|延后|挪到',
+  );
   static final RegExp _localClockPattern = RegExp(
     r'(早上|上午|中午|下午|晚上|今晚)?\s*'
     r'(\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*'
     r'(?:点|时|[:：])\s*'
     r'(\d{1,2}|[零〇一二两三四五六七八九十]{1,3}|半)?',
+  );
+  // "25分提醒我" names the minute of the current hour. The preceding
+  // boundary excludes "9点25分" and "提前25分"; "25分钟后" does not match.
+  static final RegExp _minuteOnlyReminderPattern = RegExp(
+    r'(?:^|[\s，,。；;])([0-5]?\d)\s*分(?=\s*(?:提醒|叫我|通知))',
   );
   static final RegExp _localClockRangePattern = RegExp(
     r'(?:早上|上午|中午|下午|晚上|今晚)?\s*'
@@ -147,10 +161,156 @@ class AIService {
     return null;
   }
 
+  /// Returns true when a clock is being supplied as a notification trigger,
+  /// without an explicit request to reserve or move a work slot.
+  ///
+  /// This boundary is shared by Inbox parsing and the chat tool loop. It is
+  /// intentionally conservative: when wording mentions arranging or changing
+  /// a plan, the caller keeps the model's schedule fields intact.
+  static bool isReminderOnlyRequest(String sourceText, {DateTime? now}) {
+    final text = sourceText.trim();
+    if (text.isEmpty || !_explicitReminderCue.hasMatch(text)) return false;
+    if (_explicitPlanningCue.hasMatch(text)) return false;
+    final current = now ?? DateTime.now();
+    return _parseLocalClock(text, current) != null ||
+        minuteOnlyReminderTime(text, now: current) != null;
+  }
+
+  /// Extracts the concrete reminder clock used by reminder-only capture.
+  /// Returns null for vague reminders or requests that explicitly arrange a
+  /// task, so those paths retain their normal planning semantics.
+  static DateTime? reminderOnlyTime(String sourceText, {DateTime? now}) {
+    if (!isReminderOnlyRequest(sourceText, now: now)) return null;
+    final current = now ?? DateTime.now();
+    return _parseLocalClock(sourceText, current, preferFuture: true) ??
+        minuteOnlyReminderTime(sourceText, now: current);
+  }
+
+  /// A concrete trip/appointment is an event even when phrased as a reminder.
+  /// Keep separate notification times, existing-item references and multi-step
+  /// requests with the model rather than guessing their event time.
+  static AiParsedIntent? timedActivityReminderIntent(
+    String sourceText, {
+    required DateTime now,
+  }) {
+    if (!_explicitReminderCue.hasMatch(sourceText) ||
+        _localClockPattern.allMatches(sourceText).length != 1 ||
+        RegExp(
+          r'提前|之前|以前|前提醒|分钟后|小时后|只(?:要|需)|仅|不要|不用|已有|那[个节堂]|这[个节堂]|修改|改到|改成|改为|取消|删除|撤销|是否|有没有|[？?，,；;\n]',
+        ).hasMatch(sourceText) ||
+        _parseLocalRecurrence(sourceText, now) != null) {
+      return null;
+    }
+    final title = _localCaptureTitle(sourceText);
+    if (!RegExp(r'^(?:去\s*\S|出发|开会|上课|参加|面试|就诊|看医生|约会)').hasMatch(title)) {
+      return null;
+    }
+    final time = reminderOnlyTime(sourceText, now: now);
+    if (time == null) return null;
+    return AiParsedIntent(
+      category: 'event',
+      aiSummary: title,
+      eventTime: time,
+      reminder: const AiReminderCandidate(enabled: true, advanceMinutes: [0]),
+    );
+  }
+
+  /// Correct a single explicit reminder clock before a model can persist a
+  /// next-morning guess. Multiple clocks and lead-time requests need their
+  /// own interpretation and must not be flattened to the first clock.
+  static Map<String, dynamic> normalizeClockReminderToolArguments(
+    String toolName,
+    Map<String, dynamic> arguments, {
+    required String sourceText,
+    required DateTime requestAt,
+  }) {
+    if (toolName != 'create_reminder' ||
+        _localClockPattern.allMatches(sourceText).length != 1 ||
+        RegExp(r'提前|之前|以前|前提醒|分钟后|小时后').hasMatch(sourceText) ||
+        _parseLocalRecurrence(sourceText, requestAt) != null) {
+      return arguments;
+    }
+    final time = reminderOnlyTime(sourceText, now: requestAt);
+    if (time == null) return arguments;
+    return {
+      ...arguments,
+      'anchorTime': time.toIso8601String(),
+      'advanceMinutes': [0],
+    };
+  }
+
+  /// Resolves "25分提醒我" to the next :25 on the local clock.
+  static DateTime? minuteOnlyReminderTime(String sourceText, {DateTime? now}) {
+    final text = sourceText.trim();
+    if (_localClockPattern.hasMatch(text) ||
+        RegExp(r'提前|\d\s*分钟|\d\s*分后|明天|后天|下周').hasMatch(text)) {
+      return null;
+    }
+    final match = _minuteOnlyReminderPattern.firstMatch(text);
+    final minute = int.tryParse(match?.group(1) ?? '');
+    if (minute == null) return null;
+    final current = now ?? DateTime.now();
+    var target = DateTime(
+      current.year,
+      current.month,
+      current.day,
+      current.hour,
+      minute,
+    );
+    if (target.isBefore(current)) target = target.add(const Duration(hours: 1));
+    return target;
+  }
+
+  /// Keep an explicit minute-of-hour reminder from becoming a relative delay
+  /// even when a chat model supplies a plausible but incorrect anchor time.
+  static Map<String, dynamic> normalizeMinuteOnlyReminderToolArguments(
+    String toolName,
+    Map<String, dynamic> arguments, {
+    required String sourceText,
+    required DateTime requestAt,
+  }) {
+    if (toolName != 'create_reminder' && toolName != 'update_reminder') {
+      return arguments;
+    }
+    final target = minuteOnlyReminderTime(sourceText, now: requestAt);
+    if (target == null) return arguments;
+    return {
+      ...arguments,
+      'anchorTime': target.toIso8601String(),
+      'advanceMinutes': [0],
+    };
+  }
+
+  /// Removes model-invented work scheduling from a reminder-only chat call.
+  /// Reminder tools keep their own anchorTime and are intentionally untouched.
+  static Map<String, dynamic> normalizeReminderOnlyToolArguments(
+    String toolName,
+    Map<String, dynamic> arguments, {
+    required String sourceText,
+  }) {
+    if (!isReminderOnlyRequest(sourceText) ||
+        (toolName != 'create_item' && toolName != 'update_item') ||
+        arguments['type']?.toString() != 'todo') {
+      return arguments;
+    }
+    final sanitized = Map<String, dynamic>.from(arguments);
+    sanitized.remove('scheduledAt');
+    // This is accepted by some providers even though the current shared tool
+    // schema does not expose it. Do not let it become a fallback plan length.
+    sanitized.remove('estimatedMinutes');
+    return sanitized;
+  }
+
   static AiParsedIntent? _parseLocalIntentRaw(String sourceText, DateTime now) {
     final text = sourceText.trim();
     if (text.isEmpty) return null;
-    final clock = _parseLocalClock(text, now);
+    final clock =
+        _parseLocalClock(
+          text,
+          now,
+          preferFuture: _explicitReminderCue.hasMatch(text),
+        ) ??
+        minuteOnlyReminderTime(text, now: now);
     final recurrence = _parseLocalRecurrence(text, now);
     final hasDate = _hasDateOnlyCue(text);
     final hasAction = _hasLocalActionCue(text);
@@ -172,7 +332,7 @@ class AIService {
           ? AiReminderCandidate(
               enabled: true,
               advanceMinutes: advances.isEmpty ? const [0] : advances,
-              requiresConfirmation: hasReminderCue || recurrence != null,
+              requiresConfirmation: false,
               scheduleType: recurrence?.scheduleType ?? 'once',
               scheduleInterval: recurrence?.scheduleInterval ?? 1,
               scheduleDay: recurrence?.scheduleDay,
@@ -275,7 +435,11 @@ class AIService {
     return null;
   }
 
-  static DateTime? _parseLocalClock(String text, DateTime now) {
+  static DateTime? _parseLocalClock(
+    String text,
+    DateTime now, {
+    bool preferFuture = false,
+  }) {
     final match = _localClockPattern.firstMatch(text);
     if (match == null) return null;
     final totalMinutes = _localClockMinutes(match);
@@ -284,13 +448,39 @@ class AIService {
         ? _parseDateOnlyCue(text, now)
         : DateTime(now.year, now.month, now.day);
     if (day == null) return null;
-    return DateTime(
+    var target = DateTime(
       day.year,
       day.month,
       day.day,
       totalMinutes ~/ 60,
       totalMinutes % 60,
     );
+    if (!preferFuture ||
+        _hasDateOnlyCue(text) ||
+        RegExp(r'每|工作日|周末').hasMatch(text)) {
+      return target;
+    }
+    final hourText = match.group(2)!;
+    final hour = _parseLocalNumber(hourText)!;
+    // A leading zero is explicit 24-hour notation (06:50).
+    final ambiguous =
+        match.group(1) == null &&
+        hour >= 1 &&
+        hour <= 11 &&
+        !hourText.startsWith('0');
+    if (target.isBefore(now) && ambiguous) {
+      target = target.add(const Duration(hours: 12));
+    }
+    if (target.isBefore(now)) {
+      target = DateTime(
+        now.year,
+        now.month,
+        now.day + 1,
+        totalMinutes ~/ 60,
+        totalMinutes % 60,
+      );
+    }
+    return target;
   }
 
   static int? _localClockMinutes(Match match, {String? fallbackPeriod}) {
@@ -530,7 +720,21 @@ class AIService {
   /// action after the place or punctuation/end-of-input after it. This avoids
   /// mistaking “在晚上” or “在截止前” for a location when network AI is not
   /// available.
+  static String? _explicitLocation(String text) {
+    final match = RegExp(
+      r'(?:^|[\s，,；;])地点\s*[:：]\s*([^\r\n，,；;。]+)',
+    ).firstMatch(text);
+    final value = match
+        ?.group(1)
+        ?.split(RegExp(r'\s+(?:备注|时间|标签|人物|提醒)\s*[:：]'))
+        .first
+        .trim();
+    return value == null || value.isEmpty ? null : value;
+  }
+
   static String? _parseLocalLocation(String text) {
+    final explicit = _explicitLocation(text);
+    if (explicit != null) return explicit;
     const actionPattern =
         r'(?:复习|学习|完成|提交|交|上传|写|整理|阅读|读|背|做|买|预约|上课|考试|开会|出发|缴费|报名|打卡|练习|联系|发送|归还|清理|收拾|倒|洗|取|办|准备)';
     final beforeAction = RegExp(
@@ -554,6 +758,7 @@ class AIService {
     var title = text;
     title = title.replaceAll(_localClockRangePattern, ' ');
     title = title.replaceAll(_localClockPattern, ' ');
+    title = title.replaceAll(_minuteOnlyReminderPattern, ' ').trim();
     title = title.replaceAll(
       RegExp(
         r'(每隔\s*\d{1,3}\s*天|每(?:天|日)|'
@@ -565,7 +770,7 @@ class AIService {
     title = title.replaceAll(
       RegExp(
         r'(今天|明天|后天|大后天|(?:下|本|这)?(?:周|星期|礼拜)[一二三四五六日]?|'
-        r'\d{1,2}\s*[月/.-]\s*\d{1,2})',
+        r'\d{1,2}\s*[月/.-]\s*\d{1,2}\s*(?:号|日)?)',
       ),
       ' ',
     );
@@ -582,11 +787,17 @@ class AIService {
     title = title.replaceAll(RegExp(r'(?:提醒我|别忘了|提醒)\s*'), ' ');
     if (location != null) {
       title = title.replaceAll(
+        RegExp('地点\\s*[:：]\\s*${RegExp.escape(location)}'),
+        ' ',
+      );
+      title = title.replaceAll(
         RegExp('(?:在|于)\\s*${RegExp.escape(location)}'),
         ' ',
       );
     }
+    title = title.replaceAll(RegExp(r'^(?:时间线|日程|事件)\s*[:：]?\s*'), '');
     title = title.replaceAll(RegExp(r'^(?:请|记得|提醒我|提醒|别忘了|帮我|安排|在)\s*'), '');
+    title = title.replaceAll(RegExp(r'(^|\s)号(?=\s|$)'), ' ');
     title = title.replaceAll(RegExp(r'(?:截止|最晚|之前|以前)\s*'), ' ');
     title = title.replaceAll(RegExp(r'[，。！？!?,:：；;]+'), ' ');
     return title.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -630,6 +841,7 @@ class AIService {
   "command_days": 1 | 3 | null,
   "todo_deadline": "2026-07-10T23:59:00" | null,
   "scheduled_at": "2026-07-10T09:00:00" | null,
+  "reminder_at": "2026-07-10T11:00:00" | null,
   "task_kind": "ordinary" | "timed" | "preparation",
   "attention_date": "2026-07-10" | null,
   "opens_at": "2026-07-10T08:00:00" | null
@@ -698,6 +910,8 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
 单次心情、随想、灵感 → category="draft"，返回 sentiment_reply。
 
 ═══════ 摘要规则 ═══════
+- 对事件必须单独提取 location。用户提供地点时，不得仅放进 ai_summary 或丢弃。楼名和房间号共同构成地点，保留其中的空格；没有提供地点时才返回 null，不要猜测。
+- 例如“事件：明天中午11：30 提醒我吃饭+tiger 地点：YEUNG B5211”：category=event，event_time 为明天 11:30，location="YEUNG B5211"，摘要保留吃饭及 tiger，reminder.enabled=true。也要理解“明天11点半在YEUNG B5211和tiger吃饭”等自然表达，不要求用户使用固定格式。
 - ai_summary 从用户输入中提取核心行为，去掉"我""记得提醒我""了"等冗余词。
 - 保留有意义的人物、地点、对象。例如"我5点和xxx吃饭"→"和xxx吃饭"；"5点50下班，记得提醒我"→"下班"。
 - 不要全句照抄原文，只保留关键信息。
@@ -707,6 +921,7 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
 - "5点50""5:50"等均指最近的对应时刻，默认指今天。
 - 只有日期没有时间时，写入 attention_date；scheduled_at 仅用于明确钟点。只有明确截止语义时才写入
   todo_deadline。都没有时不要凭空添加日期。
+- 仅请求提醒（例如“11:00提醒我吃饭”）时，reminder_at 写提醒触发时间，scheduled_at 必须为 null；提醒时间不等于给待办预留执行时段，也不要填写或推断预计用时。只有用户明确说安排、计划或调整排期时，才填写 scheduled_at。
 - quiz/限时测验用 task_kind="timed"，开放时间写 opens_at，截止写 todo_deadline。
 - 大作业/课程论文等需要提前准备的任务用 task_kind="preparation"。attention_date 只能来自用户明确的开始关注日或提前准备天数，缺失返回 null，不能默认截止前两天。
 - 普通任务用 task_kind="ordinary"。任务的预计用时、拆分和空档安排不属于本次整理。
@@ -714,9 +929,15 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
 
 ═══════ 提醒与命令规则 ═══════
 - 考试、上课、预约、必须按时出发或完成的事项 importance=important。
-- reminder.enabled=true 时 disturbance_level 通常为 strong，requires_confirmation=true。
-- 如果用户只说"几点提醒我做某事"，没有说"提前"，advance_minutes 必须返回 [0]。
-- 只有用户明确说"提前 15 分钟""提前 1 小时""提前多次提醒"时，advance_minutes 才返回对应提前点。
+- 有明确日期和钟点的期中考试、期末考试或其他大型正式考试，如果用户没有另行指定提醒时间，
+  默认 reminder.enabled=true、advance_minutes=[20160]（提前 14 天）、disturbance_level=strong；
+  用户明确给出的提醒时间始终优先。普通线上 Quiz、课堂 CE-Quiz 和小测不适用此默认规则。
+- reminder.enabled=true 时 disturbance_level 通常为 strong。只要发生时间明确，
+  requires_confirmation=false，用户的明确指令就是授权；只有缺少实际触发时间或时间由系统猜测时才设为 true。
+- 如果整件事只有一个钟点，例如"11:20提醒我收拾东西"，该钟点就是事件及到点提醒，advance_minutes 返回 [0]。
+- 如果事件时间和提醒时间分别写明，例如"19:00参加活动，18:50提醒我"，event_time 返回 19:00；提醒钟点会由程序换算，模型可返回 [10]。
+- 一个事件可以有多个提醒点；例如"19:00参加活动，18:30和18:50分别提醒我"，advance_minutes 返回 [30,10]。
+- 用户明确说"提前 15 分钟""提前 1 小时"时，advance_minutes 返回对应提前点；多个提前点全部保留。
 	- schedule_type 判断：
 	  * 一次性事件 → "once"
 	  * "每天""每日" → "daily"
@@ -740,16 +961,15 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
 
   static Future<Map<String, dynamic>?> parseDiaryInput(
     String content,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    void Function(String reason)? onFailure,
+  }) async {
     final settings = loadSettings();
     debugPrint(
       '[AI] 设置: enabled=${settings.enabled}, configured=${settings.isConfigured}',
     );
     if (!settings.isConfigured) {
-      debugPrint(
-        '[AI] ❌ 配置不完整或 Base URL 不安全',
-      );
+      debugPrint('[AI] ❌ 配置不完整或 Base URL 不安全');
       return null;
     }
     if (!settings.enabled) {
@@ -779,26 +999,33 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
             {'role': 'user', 'content': userMessage},
           ],
           'temperature': 0.1,
-          'max_tokens': 512,
+          'max_tokens': 2048,
           'response_format': {'type': 'json_object'},
         },
-        timeout: const Duration(seconds: 20),
+        timeout: const Duration(seconds: 90),
       );
       debugPrint('[AI] ← HTTP ${response.statusCode}');
 
       if (response.statusCode != 200) {
+        onFailure?.call('模型服务返回 HTTP ${response.statusCode}');
         debugPrint('[AI] ❌ HTTP ${response.statusCode}');
         return null;
       }
 
       final data = _decodeJsonObject(response.body);
       if (data == null) {
+        onFailure?.call('模型响应格式无法读取');
         debugPrint('[AI] ❌ 响应非有效 JSON');
         return null;
       }
 
+      if (data['choices']?[0]?['finish_reason'] == 'length') {
+        onFailure?.call('模型回复被截断，尚未完成整理');
+        return null;
+      }
       final text = data['choices']?[0]?['message']?['content']?.toString();
       if (text == null || text.trim().isEmpty) {
+        onFailure?.call('模型没有返回整理结果');
         debugPrint('[AI] ❌ 缺少 choices[0].message.content');
         return null;
       }
@@ -806,12 +1033,17 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
       debugPrint('[AI] 收到模型响应');
       final parsed = _extractJsonObject(text);
       if (parsed == null) {
+        onFailure?.call('模型返回的整理结果格式不完整');
         debugPrint('[AI] ❌ 提取 JSON 失败');
       } else {
         debugPrint('[AI] ✅ 已提取结构化结果');
       }
       return parsed;
+    } on TimeoutException {
+      onFailure?.call('模型回复超时');
+      return null;
     } catch (_) {
+      onFailure?.call('模型请求或响应处理失败');
       debugPrint('[AI] ❌ 请求或响应处理失败');
       return null;
     }
@@ -819,10 +1051,21 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
 
   static Future<AiParsedIntent?> parseDiaryIntent(
     String content,
-    DateTime now,
-  ) async {
-    final result = await parseDiaryInput(content, now);
+    DateTime now, {
+    void Function(String reason)? onFailure,
+  }) async {
+    final result = await parseDiaryInput(content, now, onFailure: onFailure);
     if (result == null) return null;
+    if (!const [
+      'draft',
+      'thought',
+      'event',
+      'todo',
+      'note',
+    ].contains(result['category'])) {
+      onFailure?.call('模型没有返回有效的事项分类');
+      return null;
+    }
     final intent = AiParsedIntent.fromJson(result);
     debugPrint(
       '[AI] 解析结果: category=${intent.category}, eventTime=${intent.eventTime != null}, todos=${intent.todos.length}',
@@ -843,10 +1086,70 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
     DateTime? now,
   }) {
     final instant = now ?? DateTime.now();
-    return _dailyMetadata(
-      _normalizeStudentLegacy(intent, sourceText: sourceText, now: instant),
-      sourceText,
-      instant,
+    final activity = timedActivityReminderIntent(sourceText, now: instant);
+    if (activity != null) {
+      final hasDuration = RegExp(r'持续|用时|分钟|小时|[-–—~至到]').hasMatch(sourceText);
+      intent = intent.copyWith(
+        category: 'event',
+        eventTime: activity.eventTime,
+        aiSummary: activity.aiSummary,
+        reminder: activity.reminder,
+        clearEventEndTime: !hasDuration,
+        clearDurationMinutes: !hasDuration,
+        clearScheduledAt: true,
+        clearReminderAt: true,
+      );
+    }
+    // Keep model interpretation primary; recover only an explicitly labelled
+    // field when the model omitted it, without guessing natural-language places.
+    if (intent.category == 'event' &&
+        (intent.location == null || intent.location!.trim().isEmpty)) {
+      intent = intent.copyWith(location: _explicitLocation(sourceText));
+    }
+    var normalized = _normalizeStudentLegacy(
+      intent,
+      sourceText: sourceText,
+      now: instant,
+    );
+    normalized = _normalizeReminderOnlyIntent(
+      normalized,
+      sourceText: sourceText,
+      now: instant,
+    );
+    return _dailyMetadata(normalized, sourceText, instant);
+  }
+
+  /// Separates a concrete notification clock from a task's execution plan.
+  /// Models sometimes return `todo.scheduled_at` for
+  /// “11:00提醒我吃饭”; that would make TodayFocus invent an 11:00–11:30
+  /// work block. Keep the todo floating and preserve the clock for the
+  /// independent reminder path instead.
+  static AiParsedIntent _normalizeReminderOnlyIntent(
+    AiParsedIntent intent, {
+    required String sourceText,
+    required DateTime now,
+  }) {
+    if (intent.category != 'todo') return intent;
+    final reminderAt = reminderOnlyTime(sourceText, now: now);
+    if (reminderAt == null) return intent;
+
+    final reminder = intent.reminder.enabled
+        ? intent.reminder.copyWith(
+            advanceMinutes: intent.reminder.advanceMinutes.isEmpty
+                ? const [0]
+                : intent.reminder.advanceMinutes,
+            requiresConfirmation: false,
+          )
+        : const AiReminderCandidate(
+            enabled: true,
+            advanceMinutes: [0],
+            requiresConfirmation: false,
+          );
+    return intent.copyWith(
+      reminder: reminder,
+      reminderAt: reminderAt,
+      clearScheduledAt: true,
+      clearTodoDeadline: !_hasDeadlineCue(sourceText),
     );
   }
 
@@ -1145,17 +1448,105 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
     final reminder = intent.reminder;
     if (!reminder.enabled) return intent;
 
+    final hasExplicitReminderCue = RegExp(r'提醒|别忘|记得').hasMatch(sourceText);
+    final hasConcreteTrigger =
+        intent.eventTime != null ||
+        intent.scheduledAt != null ||
+        intent.todoDeadline != null;
+    var normalizedReminder = reminder;
+    if (hasExplicitReminderCue && hasConcreteTrigger) {
+      // A fully specified command must not become an inert Inbox card just
+      // because a cautious model defaulted requires_confirmation to true.
+      normalizedReminder = normalizedReminder.copyWith(
+        requiresConfirmation: false,
+      );
+    }
+
+    final clockAdvances = intent.eventTime == null
+        ? const <int>[]
+        : _explicitReminderClockAdvances(
+            sourceText,
+            eventTime: intent.eventTime!,
+          );
+    if (clockAdvances.isNotEmpty) {
+      final relativeAdvances = _explicitAdvanceMinutes(sourceText);
+      return intent.copyWith(
+        reminder: normalizedReminder.copyWith(
+          advanceMinutes: {...clockAdvances, ...relativeAdvances}.toList()
+            ..sort((a, b) => b.compareTo(a)),
+        ),
+      );
+    }
+
     if (!_hasExplicitAdvanceRequest(sourceText)) {
       return intent.copyWith(
-        reminder: reminder.copyWith(advanceMinutes: const [0]),
+        reminder: normalizedReminder.copyWith(advanceMinutes: const [0]),
       );
     }
 
     final explicitAdvances = _explicitAdvanceMinutes(sourceText);
-    if (explicitAdvances.isEmpty) return intent;
+    if (explicitAdvances.isEmpty) {
+      return intent.copyWith(reminder: normalizedReminder);
+    }
     return intent.copyWith(
-      reminder: reminder.copyWith(advanceMinutes: explicitAdvances),
+      reminder: normalizedReminder.copyWith(advanceMinutes: explicitAdvances),
     );
+  }
+
+  /// Converts an explicitly stated notification clock into the relative lead
+  /// minutes used by ReminderRule. For example, an event at 19:00 followed by
+  /// "18:50 提醒我" becomes a 10-minute lead. Keeping this deterministic avoids
+  /// depending on a small model to perform clock arithmetic.
+  static List<int> _explicitReminderClockAdvances(
+    String text, {
+    required DateTime eventTime,
+  }) {
+    final values = <int>{};
+    final matches = _localClockPattern.allMatches(text).toList();
+    for (final match in matches) {
+      final before = text.substring(0, match.start);
+      final after = text.substring(match.end);
+      final clauseStart = before.lastIndexOf(RegExp(r'[，,。；;！？!?\n]')) + 1;
+      final clauseEndMatch = RegExp(r'[，,。；;！？!?\n]').firstMatch(after);
+      final clauseEnd = clauseEndMatch == null
+          ? text.length
+          : match.end + clauseEndMatch.start;
+      final clause = text.substring(clauseStart, clauseEnd);
+      final clauseClockCount = _localClockPattern.allMatches(clause).length;
+      final directlyBefore = RegExp(
+        r'(?:提醒|通知|叫)(?:我)?(?:在|于)?\s*$',
+      ).hasMatch(before);
+      final directlyAfter = RegExp(
+        r'^\s*(?:时|的时候)?\s*(?:分别|再)?\s*(?:提醒|通知|叫)',
+      ).hasMatch(after);
+      final inReminderClause =
+          clauseClockCount > 1 && RegExp(r'提醒|通知|叫').hasMatch(clause);
+      if (!directlyBefore && !directlyAfter && !inReminderClause) continue;
+
+      final clockMinutes = _localClockMinutes(match);
+      if (clockMinutes == null) continue;
+      final hasPeriod = (match.group(1) ?? '').isNotEmpty;
+      final candidates = <int>{clockMinutes};
+      // A bare "6:50" next to a 19:00 event conventionally means 18:50.
+      // Consider both halves of the day and choose the nearest earlier time.
+      if (!hasPeriod && clockMinutes < 12 * 60) {
+        candidates.add(clockMinutes + 12 * 60);
+      }
+      final eventMinutes = eventTime.hour * 60 + eventTime.minute;
+      final valid = candidates
+          .map((candidate) => eventMinutes - candidate)
+          .where(
+            (difference) =>
+                difference >= 0 &&
+                difference <= 1440 &&
+                (difference > 0 || directlyBefore || directlyAfter),
+          )
+          .toList();
+      if (valid.isNotEmpty) {
+        values.add(valid.reduce((left, right) => left < right ? left : right));
+      }
+    }
+    return values.toList()..sort((a, b) => b.compareTo(a));
   }
 
   static bool _hasExplicitAdvanceRequest(String text) {
@@ -1165,7 +1556,7 @@ category="todo"。去掉模糊时间词（"晚上""一会儿""稍后""这周"等
   static List<int> _explicitAdvanceMinutes(String text) {
     final values = <int>{};
     final numberPattern = RegExp(
-      r'(\d+|一|二|两|三|四|五|六|七|八|九|十)\s*(个)?\s*(小时|分钟|分)',
+      r'(\d+|一|二|两|三|四|五|六|七|八|九|十)\s*(个)?\s*(小时|分钟|分)(?!别)',
     );
     for (final match in numberPattern.allMatches(text)) {
       final rawNumber = match.group(1) ?? '';

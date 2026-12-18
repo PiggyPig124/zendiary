@@ -207,4 +207,105 @@ void main() {
     );
     expect(completed.isEmpty, isTrue);
   });
+
+  test(
+    'projects a recurring todo from today\'s occurrence, not its old plan',
+    () {
+      final dailyTodo = todo('daily-reading', DateTime(2026, 9, 1, 8));
+      final rule = ReminderRule(
+        id: 'daily-reading-rule',
+        title: dailyTodo.title,
+        targetType: 'todo',
+        targetId: dailyTodo.id,
+        scheduleType: 'daily',
+        anchorTime: DateTime(2026, 9, 1, 20),
+        advanceMinutes: const [0],
+      );
+
+      final focus = TodayFocusService.build(
+        now: DateTime(2026, 9, 5, 10),
+        events: const [],
+        todos: [dailyTodo],
+        rules: [rule],
+      );
+
+      expect(focus.next.single.item.id, dailyTodo.id);
+      expect(focus.next.single.startAt, DateTime(2026, 9, 5, 20));
+    },
+  );
+
+  test(
+    'routine skip, override completion and lifecycle boundaries are honored',
+    () {
+      final now = DateTime(2026, 9, 5, 10);
+      final task = todo(
+        'daily-quiz',
+        DateTime(2026, 9, 1, 8),
+        opening: DateTime(2026, 9, 5, 12),
+        deadline: DateTime(2026, 9, 5, 23),
+      );
+      ReminderRule rule({
+        List<DateTime> skipDates = const [],
+        List<RecurrenceOverride> overrides = const [],
+      }) => ReminderRule(
+        id: 'daily-quiz-rule',
+        title: task.title,
+        targetType: 'todo',
+        targetId: task.id,
+        scheduleType: 'daily',
+        anchorTime: DateTime(2026, 9, 1, 9),
+        skipDates: skipDates,
+        overrides: overrides,
+      );
+
+      expect(
+        TodayFocusService.build(
+          now: now,
+          events: const [],
+          todos: [task],
+          rules: [
+            rule(skipDates: [DateTime(2026, 9, 5)]),
+          ],
+        ).isEmpty,
+        isTrue,
+      );
+      expect(
+        TodayFocusService.build(
+          now: now,
+          events: const [],
+          todos: [task],
+          rules: [
+            rule(
+              overrides: [
+                RecurrenceOverride(
+                  originalDate: DateTime(2026, 9, 5),
+                  newTime: DateTime(2026, 9, 5, 14),
+                ),
+              ],
+            ),
+          ],
+        ).isEmpty,
+        isTrue,
+      );
+      expect(
+        TodayFocusService.build(
+          now: DateTime(2026, 9, 5, 15),
+          events: const [],
+          todos: [task],
+          rules: [
+            rule(
+              overrides: [
+                RecurrenceOverride(
+                  originalDate: DateTime(2026, 9, 5),
+                  newTime: DateTime(2026, 9, 5, 14),
+                  isCompleted: true,
+                ),
+              ],
+            ),
+          ],
+        ).isEmpty,
+        isTrue,
+      );
+    },
+  );
 }

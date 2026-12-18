@@ -10,6 +10,7 @@ import '../../models/todo_task.dart';
 import '../../models/unified_item.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/reminder_rule_provider.dart';
+import '../../services/event_overlap_service.dart';
 import '../../services/planner_service.dart';
 import 'timeline_data.dart';
 import 'timeline_shared.dart';
@@ -17,9 +18,9 @@ import 'timeline_shared.dart';
 class WeekView extends ConsumerWidget {
   final DateTime weekStart;
 
-  /// The day that should be visible first when the week is paged on a phone.
-  /// Desktop keeps all seven cards in view, but a phone must not open on
-  /// Monday when the user is actually planning Friday.
+  /// Retained for callers that open the weekly plan from a selected day.
+  /// The compact week layout now keeps all days in one scrollable column on
+  /// narrow screens, so no separate pager needs to be positioned.
   final DateTime? focusDay;
   final ValueChanged<UnifiedItem>? onItemTap;
   final void Function(TodoTask todo, DateTime date)? onScheduleTodo;
@@ -85,19 +86,11 @@ class WeekView extends ConsumerWidget {
           builder: (context, constraints) {
             final isTablet =
                 constraints.maxWidth >= 600 && constraints.maxWidth < 980;
-            final cardHeight = constraints.maxWidth < 600
-                ? 272.0
-                : isTablet
-                ? 188.0
-                : 206.0;
-            final visibleCount = ((cardHeight - 92) / 40).floor().clamp(2, 5);
             final today = DateTime.now();
             final cards = week.days
                 .map(
                   (day) => _WeekDayCard(
                     summary: day,
-                    visibleCount: visibleCount,
-                    distanceFromToday: _distanceDays(day.day, today),
                     isToday: isSameDay(day.day, today),
                     isWeekend: day.day.weekday == 6 || day.day.weekday == 7,
                     todoForId: (id) => todos.cast<TodoTask?>().firstWhere(
@@ -157,22 +150,19 @@ class WeekView extends ConsumerWidget {
                 .toList();
 
             if (constraints.maxWidth < 600) {
-              return SizedBox(
-                height: cardHeight,
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: _PhoneWeekPager(
-                        cards: cards,
-                        initialPage: _initialPageIndex,
-                      ),
-                    ),
-                    const Padding(
-                      padding: EdgeInsets.only(top: 4),
-                      child: Text('左右滑动查看每天', style: ZenTheme.caption),
-                    ),
+              // Keep the phone layout one column so every day remains
+              // reachable through the page's primary scroll view.  The card
+              // itself owns its natural height instead of a fixed viewport;
+              // this keeps empty days short and busy days readable.
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < cards.length; i++) ...[
+                    cards[i],
+                    if (i != cards.length - 1)
+                      const SizedBox(height: ZenTheme.spaceMd),
                   ],
-                ),
+                ],
               );
             }
 
@@ -180,7 +170,7 @@ class WeekView extends ConsumerWidget {
               return Column(
                 children: [
                   for (var i = 0; i < cards.length; i++) ...[
-                    SizedBox(height: cardHeight, child: cards[i]),
+                    cards[i],
                     if (i != cards.length - 1)
                       const SizedBox(height: ZenTheme.spaceMd),
                   ],
@@ -189,32 +179,32 @@ class WeekView extends ConsumerWidget {
             }
 
             final cardWidth = (constraints.maxWidth - ZenTheme.spaceLg) / 2;
-            return Wrap(
-              spacing: ZenTheme.spaceLg,
-              runSpacing: ZenTheme.spaceLg,
+            // Rows deliberately align to the top.  A Row's height follows
+            // its taller sibling while each card keeps its own content
+            // height, so an empty day is never stretched to match a busy one.
+            return Column(
               children: [
-                for (final card in cards)
-                  SizedBox(width: cardWidth, height: cardHeight, child: card),
+                for (var i = 0; i < cards.length; i += 2) ...[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(width: cardWidth, child: cards[i]),
+                      const SizedBox(width: ZenTheme.spaceLg),
+                      if (i + 1 < cards.length)
+                        SizedBox(width: cardWidth, child: cards[i + 1])
+                      else
+                        SizedBox(width: cardWidth),
+                    ],
+                  ),
+                  if (i + 2 < cards.length)
+                    const SizedBox(height: ZenTheme.spaceLg),
+                ],
               ],
             );
           },
         ),
       ],
     );
-  }
-
-  int get _initialPageIndex {
-    final target = focusDay ?? DateTime.now();
-    final offset = DateTime(target.year, target.month, target.day)
-        .difference(DateTime(weekStart.year, weekStart.month, weekStart.day))
-        .inDays;
-    return offset.clamp(0, 6);
-  }
-
-  int _distanceDays(DateTime a, DateTime b) {
-    final da = DateTime(a.year, a.month, a.day);
-    final db = DateTime(b.year, b.month, b.day);
-    return (da.difference(db).inDays).abs();
   }
 
   void _scheduleTodoFromWeekCard(
@@ -285,44 +275,21 @@ class _WeekOverviewHeader extends StatelessWidget {
         : '${DateFormat('M月d日').format(weekStart)} — ${DateFormat('M月d日').format(end)}';
     final activeDays = week.days.where((day) => day.totalCount > 0).length;
 
-    return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: ZenTheme.spaceXl,
-        vertical: ZenTheme.spaceLg,
-      ),
-      decoration: BoxDecoration(
-        color: ZenTheme.backgroundWarm,
-        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
-        border: Border.all(color: ZenTheme.borderSubtle),
-      ),
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ZenTheme.spaceSm),
       child: Row(
         children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: ZenTheme.accentMatcha.withValues(alpha: 0.13),
-              borderRadius: BorderRadius.circular(13),
-            ),
-            child: const Icon(
-              Icons.calendar_view_week_outlined,
-              color: ZenTheme.accentMatcha,
-              size: 21,
-            ),
+          const Icon(
+            Icons.calendar_view_week_outlined,
+            color: ZenTheme.accentMatcha,
+            size: 20,
           ),
           const SizedBox(width: ZenTheme.spaceMd),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '本周安排',
-                  style: ZenTheme.textStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: ZenTheme.textHeading,
-                  ),
-                ),
+                Text('本周安排', style: ZenTheme.headingSection),
                 const SizedBox(height: 2),
                 Text(range, style: ZenTheme.caption),
               ],
@@ -342,62 +309,10 @@ class _WeekOverviewHeader extends StatelessWidget {
   }
 }
 
-class _PhoneWeekPager extends StatefulWidget {
-  final List<Widget> cards;
-  final int initialPage;
-
-  const _PhoneWeekPager({required this.cards, required this.initialPage});
-
-  @override
-  State<_PhoneWeekPager> createState() => _PhoneWeekPagerState();
-}
-
-class _PhoneWeekPagerState extends State<_PhoneWeekPager> {
-  late final PageController _controller;
-  var _page = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _page = widget.initialPage;
-    _controller = PageController(initialPage: _page);
-  }
-
-  @override
-  void didUpdateWidget(covariant _PhoneWeekPager oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.initialPage == _page || !_controller.hasClients) return;
-    _page = widget.initialPage;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _controller.hasClients) {
-        _controller.jumpToPage(_page);
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PageView.builder(
-      controller: _controller,
-      itemCount: widget.cards.length,
-      onPageChanged: (page) => _page = page,
-      itemBuilder: (_, index) => widget.cards[index],
-    );
-  }
-}
-
 // ── 周卡片 ──
 
 class _WeekDayCard extends StatelessWidget {
   final TimelineDaySummary summary;
-  final int visibleCount;
-  final int distanceFromToday;
   final bool isToday;
   final bool isWeekend;
   final TodoTask? Function(String id) todoForId;
@@ -407,8 +322,6 @@ class _WeekDayCard extends StatelessWidget {
 
   const _WeekDayCard({
     required this.summary,
-    required this.visibleCount,
-    required this.distanceFromToday,
     required this.isToday,
     required this.isWeekend,
     required this.todoForId,
@@ -419,35 +332,17 @@ class _WeekDayCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final visibleItems = summary.items.take(visibleCount).toList();
-    final overflow = summary.items.length - visibleItems.length;
+    // Cards now size to their content.  Rendering every item keeps the full
+    // overlap group and each day's details reachable without an inner fixed
+    // height viewport hiding the tail of a busy day.
+    final visibleItems = summary.items;
+    final overlappingEventIds = _overlappingEventIdsForItems(
+      visibleItems,
+      summary.events,
+    );
     final completedOverflow = summary.completedCount;
     final visibleCompleted = summary.completedTodos.take(2).toList();
     final completedExtra = summary.completedCount - visibleCompleted.length;
-
-    // 顶部 accent bar 颜色
-    final Color accentBarColor;
-    if (isToday) {
-      accentBarColor = ZenTheme.statusToday;
-    } else if (summary.totalCount == 0) {
-      accentBarColor = ZenTheme.borderCard;
-    } else if (isWeekend) {
-      accentBarColor = ZenTheme.textWeekend.withValues(alpha: 0.3);
-    } else {
-      accentBarColor = ZenTheme.accentMatcha.withValues(alpha: 0.3);
-    }
-
-    // 卡片背景（温度渐变）
-    final Color cardBg;
-    if (isToday) {
-      cardBg = ZenTheme.backgroundToday;
-    } else if (distanceFromToday <= 2) {
-      cardBg = ZenTheme.backgroundWeekNear;
-    } else if (isWeekend) {
-      cardBg = ZenTheme.backgroundWeekend;
-    } else {
-      cardBg = ZenTheme.backgroundCard;
-    }
 
     // 提取 spanning 条（仅 event 类型且标记了 spanning 边界）
     final spanningItems = summary.items
@@ -469,23 +364,13 @@ class _WeekDayCard extends StatelessWidget {
         child: Ink(
           padding: const EdgeInsets.all(ZenTheme.spaceLg),
           decoration: BoxDecoration(
-            color: cardBg,
+            color: ZenTheme.backgroundCard,
             borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
-            border: Border.all(
-              color: isToday ? ZenTheme.statusToday : ZenTheme.borderSubtle,
-            ),
+            border: Border.all(color: ZenTheme.borderSubtle),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 顶部 accent bar
-              Container(
-                height: 2,
-                decoration: BoxDecoration(
-                  color: accentBarColor,
-                  borderRadius: BorderRadius.circular(1),
-                ),
-              ),
               // spanning 跨天条
               if (spanningItems.isNotEmpty) ...[
                 const SizedBox(height: 4),
@@ -498,45 +383,54 @@ class _WeekDayCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 4),
               ],
-              const SizedBox(height: ZenTheme.spaceSm),
               // 日期是每天的视觉锚点，状态信息收在右侧，避免窄卡片拥挤。
               Row(
                 children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: isToday
-                          ? ZenTheme.statusToday
-                          : ZenTheme.backgroundWarm,
-                      borderRadius: BorderRadius.circular(11),
-                    ),
-                    child: Text(
-                      DateFormat('d').format(summary.day),
-                      style: ZenTheme.textStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                        color: isToday
-                            ? ZenTheme.backgroundCard
-                            : ZenTheme.textHeading,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: ZenTheme.spaceSm),
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            DateFormat('d').format(summary.day),
+                            style: ZenTheme.textStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              color: isToday
+                                  ? ZenTheme.statusToday
+                                  : ZenTheme.textHeading,
+                            ),
+                          ),
+                          if (isToday) ...[
+                            const SizedBox(width: 5),
+                            Container(
+                              width: 5,
+                              height: 5,
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: ZenTheme.statusToday,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
                       Text(
                         _weekdayLabel(summary.day.weekday),
                         style: ZenTheme.textStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
                           color: isWeekend
-                              ? ZenTheme.textWeekend
+                              ? ZenTheme.textMuted
                               : ZenTheme.textHeading,
                         ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(width: ZenTheme.spaceSm),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       Text(
                         isToday ? '今天' : DateFormat('M月').format(summary.day),
                         style: ZenTheme.caption,
@@ -559,55 +453,41 @@ class _WeekDayCard extends StatelessWidget {
                 color: ZenTheme.borderSubtle.withValues(alpha: 0.8),
               ),
               const SizedBox(height: ZenTheme.spaceXs),
-              Expanded(
-                child: visibleItems.isEmpty
-                    ? Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          '留白',
-                          style: ZenTheme.textStyle(
-                            fontSize: 12,
-                            color: ZenTheme.textMuted.withValues(alpha: 0.7),
-                          ),
-                        ),
-                      )
-                    : Column(
-                        children: [
-                          for (final item in visibleItems)
-                            _WeekItemLine(
-                              item: item,
-                              todo: todoForId(item.id),
-                              onTap: onItemTap == null
-                                  ? null
-                                  : () => onItemTap!(item),
-                            ),
-                        ],
+              if (visibleItems.isEmpty && completedOverflow == 0)
+                Text(
+                  '留白',
+                  style: ZenTheme.textStyle(
+                    fontSize: 12,
+                    color: ZenTheme.textMuted.withValues(alpha: 0.7),
+                  ),
+                )
+              else
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final item in visibleItems)
+                      _WeekItemLine(
+                        item: item,
+                        day: summary.day,
+                        todo: todoForId(item.id),
+                        isOverlapping: overlappingEventIds.contains(item.id),
+                        onTap: onItemTap == null
+                            ? null
+                            : () => onItemTap!(item),
                       ),
-              ),
-              if (overflow > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: ZenTheme.spaceXs),
-                  child: Text(
-                    '还有 $overflow 条 · 查看当天',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ZenTheme.textStyle(
-                      fontSize: 11,
-                      color: ZenTheme.accentMatcha,
-                    ),
-                  ),
+                    if (completedOverflow > 0) ...[
+                      for (final c in visibleCompleted)
+                        _WeekCompletedLine(title: c.title),
+                      if (completedExtra > 0)
+                        Text(
+                          '+ $completedExtra 已完成',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ZenTheme.caption,
+                        ),
+                    ],
+                  ],
                 ),
-              if (completedOverflow > 0) ...[
-                for (final c in visibleCompleted)
-                  _WeekCompletedLine(title: c.title),
-                if (completedExtra > 0)
-                  Text(
-                    '+ $completedExtra 已完成',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ZenTheme.caption,
-                  ),
-              ],
             ],
           ),
         ),
@@ -633,6 +513,26 @@ class _WeekDayCard extends StatelessWidget {
 
   static String _weekdayLabel(int weekday) {
     return const ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][weekday - 1];
+  }
+
+  Set<String> _overlappingEventIdsForItems(
+    List<TimelineDayItem> items,
+    List<DiaryEntry> events,
+  ) {
+    final eventIds = items
+        .where((item) => item.type == TimelineDayItemType.event)
+        .map((item) => item.id)
+        .toSet();
+    if (eventIds.isEmpty) return <String>{};
+
+    final ids = <String>{};
+    for (final group in groupOverlappingEvents(events)) {
+      if (group.length > 1 &&
+          group.any((event) => eventIds.contains(event.id))) {
+        ids.addAll(group.map((event) => event.id));
+      }
+    }
+    return ids;
   }
 }
 
@@ -662,21 +562,18 @@ class _Badges extends StatelessWidget {
         if (completedEventCount > 0)
           _Badge(
             label: '✓$completedEventCount',
-            color: ZenTheme.backgroundWarm,
             textColor: ZenTheme.textCompleted,
             dotColor: ZenTheme.textCompleted,
           ),
         if (summary.deadlineCount > 0)
           _Badge(
             label: '${summary.deadlineCount} 截止',
-            color: ZenTheme.statusDeadlineBg,
             textColor: ZenTheme.statusDeadlineText,
             dotColor: ZenTheme.statusToday,
           ),
         if (summary.todoCount > 0)
           _Badge(
             label: '${summary.todoCount} 待办',
-            color: ZenTheme.statusTodoBg,
             textColor: ZenTheme.statusUpcoming,
             dotColor: ZenTheme.statusUpcoming,
           ),
@@ -689,10 +586,18 @@ class _Badges extends StatelessWidget {
 
 class _WeekItemLine extends StatelessWidget {
   final TimelineDayItem item;
+  final DateTime day;
   final TodoTask? todo;
+  final bool isOverlapping;
   final VoidCallback? onTap;
 
-  const _WeekItemLine({required this.item, this.todo, this.onTap});
+  const _WeekItemLine({
+    required this.item,
+    required this.day,
+    this.todo,
+    this.isOverlapping = false,
+    this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -723,7 +628,7 @@ class _WeekItemLine extends StatelessWidget {
                 _leadingText(item),
                 maxLines: 1,
                 overflow: TextOverflow.clip,
-                style: ZenTheme.textStyle(fontSize: 11, color: textColor),
+                style: ZenTheme.textStyle(fontSize: 12, color: textColor),
               ),
             ),
             const SizedBox(width: 7),
@@ -731,23 +636,62 @@ class _WeekItemLine extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ZenTheme.textStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: isDeadline
-                          ? ZenTheme.statusDeadlineText
-                          : isCompleted
-                          ? ZenTheme.textCompleted
-                          : ZenTheme.textHeading,
-                      decoration: isCompleted
-                          ? TextDecoration.lineThrough
-                          : null,
-                    ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text.rich(
+                          timelineTitleSpan(
+                            item.title,
+                            ZenTheme.textStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: isDeadline
+                                  ? ZenTheme.statusDeadlineText
+                                  : isCompleted
+                                  ? ZenTheme.textCompleted
+                                  : ZenTheme.textHeading,
+                              decoration: isCompleted
+                                  ? TextDecoration.lineThrough
+                                  : null,
+                            ),
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (isEvent && isOverlapping) ...[
+                        const SizedBox(width: 4),
+                        Text(
+                          '同时段',
+                          maxLines: 1,
+                          style: ZenTheme.textStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w600,
+                            color: ZenTheme.accentMatcha,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
+                  if (isEvent && item.time != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        timelineIntervalLabel(
+                          item.time!,
+                          item.endTime,
+                          day: day,
+                        ),
+                        style: ZenTheme.textStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: isCompleted
+                              ? ZenTheme.textCompleted
+                              : ZenTheme.accentMatcha,
+                        ),
+                      ),
+                    ),
                   if (isEvent && item.meta?.trim().isNotEmpty == true)
                     Padding(
                       padding: const EdgeInsets.only(top: 1),
@@ -765,7 +709,7 @@ class _WeekItemLine extends StatelessWidget {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ZenTheme.textStyle(
-                                fontSize: 10,
+                                fontSize: 12,
                                 color: ZenTheme.textMuted,
                               ),
                             ),
@@ -799,6 +743,8 @@ class _WeekItemLine extends StatelessWidget {
         'tonight' => '今晚',
         'today' => '今天',
         'missed' => '错过',
+        'opens' => '开放',
+        'active' => '进行中',
         _ => '待办',
       };
     }
@@ -825,8 +771,8 @@ class _WeekCompletedLine extends StatelessWidget {
               title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 11,
+              style: ZenTheme.textStyle(
+                fontSize: 12,
                 color: ZenTheme.textCompleted,
                 decoration: TextDecoration.lineThrough,
               ),
@@ -1011,31 +957,25 @@ class _SpanningBar extends StatelessWidget {
 
 class _Badge extends StatelessWidget {
   final String label;
-  final Color color;
   final Color textColor;
   final Color dotColor;
 
   const _Badge({
     required this.label,
-    this.color = ZenTheme.backgroundWarm,
     this.textColor = ZenTheme.interactiveBrown,
     this.dotColor = ZenTheme.interactiveBrown,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(ZenTheme.radiusFull),
-      ),
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 4,
-            height: 4,
+            width: 5,
+            height: 5,
             decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
           ),
           const SizedBox(width: 4),
@@ -1043,7 +983,7 @@ class _Badge extends StatelessWidget {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: ZenTheme.textStyle(fontSize: 10, color: textColor),
+            style: ZenTheme.labelSmall.copyWith(color: textColor),
           ),
         ],
       ),

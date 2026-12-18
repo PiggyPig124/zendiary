@@ -34,12 +34,14 @@ class NotificationTargetResolver {
           orElse: () => null,
         );
         if (todo == null) return null;
-        final recurring = const [
-          'daily',
-          'weekly',
-          'every_n_days',
-          'monthly',
-        ].contains(rule.scheduleType);
+        final recurring =
+            !rule.isCustomReminder &&
+            const [
+              'daily',
+              'weekly',
+              'every_n_days',
+              'monthly',
+            ].contains(rule.scheduleType);
         return unifiedTodoItem(
           todo,
           now,
@@ -75,7 +77,9 @@ class NotificationTargetResolver {
     ReminderRule rule,
     DateTime? occurrenceTime,
   ) {
-    if (occurrenceTime == null || rule.scheduleType == 'once') {
+    if (rule.isCustomReminder ||
+        occurrenceTime == null ||
+        rule.scheduleType == 'once') {
       return unifiedEventItem(entry);
     }
     final dayStart = DateTime(

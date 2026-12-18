@@ -1,18 +1,28 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'sync_panel.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/zen_theme.dart';
 import '../../models/ai_settings.dart';
 import '../../providers/app_providers.dart';
+import '../../providers/chat_provider.dart';
 import '../../providers/notebook_provider.dart';
 import '../../providers/reminder_rule_provider.dart';
 import '../../services/ai_service.dart';
+import '../../services/ai_capability_service.dart';
 import '../../services/local_data_service.dart';
 import '../../services/startup_service.dart';
 import '../../services/system_notification_service.dart';
 import '../common/page_header.dart';
+import '../navigation_state.dart';
+
+String _formatBackupTime(DateTime value) {
+  String two(int number) => number.toString().padLeft(2, '0');
+  return '${value.year}-${two(value.month)}-${two(value.day)} '
+      '${two(value.hour)}:${two(value.minute)}';
+}
 
 final aiSettingsProvider = NotifierProvider<AISettingsNotifier, AISettings>(
   AISettingsNotifier.new,
@@ -143,7 +153,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       _testing = true;
       _testResult = null;
     });
-    final error = await AIService.testConnection(_currentSettings());
+    final error = await AICapabilityService.testToolCalling(_currentSettings());
     if (!mounted) return;
     if (error == null) {
       await ref
@@ -252,6 +262,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   }
 
   Future<void> _importBackupFile() async {
+    if (ref.read(chatControllerProvider).busy) {
+      _showSnack('请等当前 AI 对话结束，再导入备份');
+      return;
+    }
     final preview = _backupPreview;
     if (preview == null) return;
     if (!preview.isZenDiaryBackup) {
@@ -267,6 +281,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       ref.invalidate(notebookListProvider);
       ref.invalidate(reminderRuleProvider);
       ref.invalidate(aiSettingsProvider);
+      ref.invalidate(chatControllerProvider);
       final settings = AIService.loadSettings();
       _baseUrlCtrl.text = settings.baseUrl;
       _apiKeyCtrl.text = settings.apiKey;
@@ -321,7 +336,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: ZenTheme.backgroundCanvas,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(ZenTheme.radiusDialog),
+        ),
         title: const Row(
           children: [
             Icon(
@@ -330,14 +347,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               size: 24,
             ),
             SizedBox(width: 10),
-            Text('初始化新版工作区', style: TextStyle(fontSize: 17)),
+            Text('初始化新版工作区', style: ZenTheme.headingSection),
           ],
         ),
-        content: const Text(
-          '此操作将清空 ZenDiary 2.0 工作区中的随笔、待办、笔记和提醒规则，'
+        content: Text(
+          '此操作将清空 ZenDiary 2.0 工作区中的随笔、待办、笔记、提醒规则、AI 对话和修改记录，'
           '但不会删除旧版存储、设置或数据目录。\n\n'
+          '若已连接同步，会先断开这台设备；服务器和其他设备的数据保留。\n\n'
           '此操作不可撤销，建议先导出备份。',
-          style: TextStyle(fontSize: 14, height: 1.5),
+          style: ZenTheme.bodyDialog.copyWith(height: 1.5),
         ),
         actions: [
           TextButton(
@@ -362,6 +380,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   }
 
   Future<void> _initializeWorkspace() async {
+    if (ref.read(chatControllerProvider).busy) {
+      _showSnack('请等当前 AI 对话结束，再初始化工作区');
+      return;
+    }
     setState(() => _resetting = true);
     try {
       await LocalDataService.clearV2Workspace();
@@ -370,6 +392,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       ref.invalidate(todoListProvider);
       ref.invalidate(notebookListProvider);
       ref.invalidate(reminderRuleProvider);
+      ref.invalidate(chatControllerProvider);
       _testResult = null;
       if (!mounted) return;
       _showSnack('新版工作区已初始化；旧版存储和设置保持不变');
@@ -394,14 +417,24 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(aiSettingsProvider);
+    final autoBackup = ref.watch(autoBackupStatusProvider);
+    final autoBackupMessage = autoBackup.lastSuccessAt == null
+        ? (autoBackup.hasFailure
+              ? '自动备份上次失败：${autoBackup.lastError}'
+              : '自动备份将在启动并完成迁移后运行')
+        : autoBackup.hasFailure
+        ? '最近一次自动备份：${_formatBackupTime(autoBackup.lastSuccessAt!)} · 上次失败：${autoBackup.lastError}'
+        : '最近一次自动备份：${_formatBackupTime(autoBackup.lastSuccessAt!)} · 每天最多一次，保留最近 7 份';
 
     return Column(
       children: [
         const PageHeader(title: '设置'),
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(24, 20, 24, 40),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
             children: [
+              const SyncPanel(),
+              const Divider(height: 32),
               _SectionHeader(
                 title: '显示密度',
                 trailing: SegmentedButton<UiDensity>(
@@ -418,8 +451,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       .read(uiDensityProvider.notifier)
                       .setDensity(value.first),
                   style: SegmentedButton.styleFrom(
-                    selectedBackgroundColor: ZenTheme.accentMatcha,
-                    selectedForegroundColor: ZenTheme.contentOnAccent,
+                    selectedBackgroundColor: ZenTheme.interactivePressed,
+                    selectedForegroundColor: ZenTheme.textHeading,
                   ),
                 ),
               ),
@@ -428,12 +461,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 '同时调整列表行高、按钮间距和页面留白；标准适合日常使用。',
                 style: TextStyle(fontSize: 12, color: ZenTheme.textMuted),
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 18),
               _SectionHeader(
                 title: 'AI 助手',
                 trailing: Switch(
                   value: settings.enabled,
-                  activeThumbColor: ZenTheme.interactiveBrown,
+                  activeThumbColor: ZenTheme.accentGreen,
                   onChanged: (value) {
                     ref
                         .read(aiSettingsProvider.notifier)
@@ -444,11 +477,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               const SizedBox(height: 4),
               Text(
                 settings.enabled && settings.isConfigured
-                    ? 'AI 已启用：随笔会自动分析到时间线或待办'
-                    : 'AI 未完整配置：明确日期、时间和任务仍会用本地规则整理，其余保存为随笔',
+                    ? 'AI 对话可以查询和修改待办、日程、笔记与提醒。每次执行有记录，可在对话中撤销。'
+                    : '配置支持工具调用的模型后，可通过多轮对话管理事项。手动记录和提醒管理始终可用。',
                 style: TextStyle(fontSize: 12, color: ZenTheme.textMuted),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 18),
               const _SectionHeader(title: '服务商快速选择'),
               const SizedBox(height: 10),
               Wrap(
@@ -464,7 +497,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     )
                     .toList(),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 18),
               const _SectionHeader(title: 'API 配置'),
               const SizedBox(height: 12),
               _ZenField(
@@ -495,12 +528,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               _ZenField(
                 label: '模型名称',
                 controller: _modelCtrl,
-                hint: 'deepseek-chat / qwen-turbo',
+                hint: '填写服务商提供的模型 ID（支持工具调用）',
                 prefixIcon: Icons.smart_toy_outlined,
               ),
               const SizedBox(height: 16),
               _ModelReference(),
-              const SizedBox(height: 24),
+              const SizedBox(height: 18),
               Row(
                 children: [
                   Expanded(
@@ -512,13 +545,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.wifi_tethering_outlined, size: 16),
-                      label: Text(_testing ? '测试中...' : '测试连接'),
+                      label: Text(_testing ? '测试中...' : '测试工具调用'),
                       onPressed: _testing ? null : _testConnection,
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: ZenTheme.interactiveBrown,
-                        side: const BorderSide(
-                          color: ZenTheme.interactiveBrown,
-                        ),
+                        foregroundColor: ZenTheme.accentGreen,
+                        side: const BorderSide(color: ZenTheme.accentGreen),
+                        minimumSize: const Size(40, 40),
                         padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
                     ),
@@ -530,8 +562,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       label: const Text('保存设置'),
                       onPressed: _save,
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: ZenTheme.interactiveBrown,
+                        backgroundColor: ZenTheme.accentGreen,
                         foregroundColor: ZenTheme.contentOnAccent,
+                        minimumSize: const Size(40, 40),
                         padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
                     ),
@@ -542,7 +575,27 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 const SizedBox(height: 16),
                 _TestResultBanner(result: _testResult!),
               ],
-              const SizedBox(height: 32),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 12,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => ref
+                        .read(navIndexProvider.notifier)
+                        .setIndex(navIndexChat),
+                    icon: const Icon(Icons.chat_bubble_outline),
+                    label: const Text('打开 AI 对话'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => ref
+                        .read(navIndexProvider.notifier)
+                        .setIndex(navIndexReminders),
+                    icon: const Icon(Icons.notifications_outlined),
+                    label: const Text('手动管理提醒'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
               const Divider(),
               const SizedBox(height: 16),
               _SectionHeader(
@@ -563,8 +616,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       ? null
                       : _registerSystemNotifications,
                   style: OutlinedButton.styleFrom(
-                    foregroundColor: ZenTheme.interactiveBrown,
-                    side: const BorderSide(color: ZenTheme.borderButton),
+                    foregroundColor: ZenTheme.accentGreen,
+                    side: const BorderSide(color: ZenTheme.accentGreen),
+                    minimumSize: const Size(40, 40),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 10,
@@ -598,9 +652,14 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: health.reliable
-                          ? ZenTheme.statusSuccess.withValues(alpha: 0.08)
-                          : ZenTheme.warningOrange.withValues(alpha: 0.10),
-                      borderRadius: BorderRadius.circular(10),
+                          ? ZenTheme.backgroundCard
+                          : ZenTheme.statusDeadlineBg,
+                      borderRadius: BorderRadius.circular(ZenTheme.radiusMd),
+                      border: Border.all(
+                        color: health.reliable
+                            ? ZenTheme.statusSuccessBorder
+                            : ZenTheme.borderWarm,
+                      ),
                     ),
                     child: Row(
                       children: [
@@ -633,29 +692,32 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   ),
                   decoration: BoxDecoration(
                     color: ZenTheme.backgroundMuted,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(ZenTheme.radiusMd),
                     border: Border.all(color: ZenTheme.borderCard),
                   ),
-                  child: SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('登录 Windows 后启动到托盘'),
-                    subtitle: const Text(
-                      '便携版重启后仍可检查课程和待办提醒；从托盘完全退出后不会继续提醒。',
-                      style: TextStyle(fontSize: 12, height: 1.35),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('登录 Windows 后启动到托盘'),
+                      subtitle: const Text(
+                        '便携版重启后仍可检查课程和待办提醒；从托盘完全退出后不会继续提醒。',
+                        style: TextStyle(fontSize: 12, height: 1.35),
+                      ),
+                      value: _startupEnabled,
+                      onChanged: _savingStartup ? null : _toggleStartup,
+                      secondary: _savingStartup
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.rocket_launch_outlined),
                     ),
-                    value: _startupEnabled,
-                    onChanged: _savingStartup ? null : _toggleStartup,
-                    secondary: _savingStartup
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.rocket_launch_outlined),
                   ),
                 ),
               ],
-              const SizedBox(height: 32),
+              const SizedBox(height: 20),
               const Divider(),
               const SizedBox(height: 16),
               _SectionHeader(
@@ -671,8 +733,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   label: Text(_exportingBackup ? '导出中...' : '导出备份'),
                   onPressed: _exportingBackup ? null : _exportBackup,
                   style: OutlinedButton.styleFrom(
-                    foregroundColor: ZenTheme.interactiveBrown,
-                    side: const BorderSide(color: ZenTheme.borderButton),
+                    foregroundColor: ZenTheme.accentGreen,
+                    side: const BorderSide(color: ZenTheme.accentGreen),
+                    minimumSize: const Size(40, 40),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 10,
@@ -686,7 +749,35 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 onSaveDataDirectory: _saveDataDirectory,
               ),
               const SizedBox(height: 12),
-              const Text('数据保存在本机。电脑与手机不会自动同步，备份用于手动迁移。'),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: ZenTheme.backgroundMuted,
+                  borderRadius: BorderRadius.circular(ZenTheme.radiusMd),
+                  border: Border.all(color: ZenTheme.borderCard),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      autoBackup.hasFailure
+                          ? Icons.info_outline
+                          : Icons.backup_outlined,
+                      size: 18,
+                      color: ZenTheme.textMuted,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        autoBackupMessage,
+                        style: const TextStyle(fontSize: 12, height: 1.4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text('数据保存在本机，备份用于恢复与迁移。跨设备同步可在上方“设备同步”中连接。'),
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: _previewingBackup || _importingBackup
@@ -703,7 +794,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 onPreview: _previewBackupFile,
                 onImport: _importBackupFile,
               ),
-              const SizedBox(height: 32),
+              const SizedBox(height: 20),
               const Divider(),
               const SizedBox(height: 16),
               _SectionHeader(
@@ -740,10 +831,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               ),
               const SizedBox(height: 10),
               const Text(
-                '只清空新版工作区；旧版存储、设置和数据目录会保留。此操作不可撤销，建议先导出备份。',
+                '只清空本机新版工作区并断开同步；服务器和其他设备的数据保留。旧版存储、设置和数据目录保留，建议先导出备份。',
                 style: TextStyle(fontSize: 12, color: ZenTheme.statusError),
               ),
-              const SizedBox(height: 32),
+              const SizedBox(height: 20),
               const Divider(),
               const SizedBox(height: 16),
               const _SectionHeader(title: '关于 ZenDiary'),
@@ -783,10 +874,10 @@ class _LocalDataPanel extends StatelessWidget {
         final boxPaths = LocalDataService.boxPaths();
 
         return Container(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(ZenTheme.cardPadding),
           decoration: BoxDecoration(
             color: ZenTheme.backgroundMuted,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
             border: Border.all(color: ZenTheme.borderCard),
           ),
           child: Column(
@@ -816,18 +907,16 @@ class _LocalDataPanel extends StatelessWidget {
                   filled: true,
                   fillColor: ZenTheme.backgroundCard,
                   border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
                     borderSide: const BorderSide(color: ZenTheme.borderCard),
                   ),
                   enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
                     borderSide: const BorderSide(color: ZenTheme.borderCard),
                   ),
                   focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: const BorderSide(
-                      color: ZenTheme.interactiveBrown,
-                    ),
+                    borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
+                    borderSide: const BorderSide(color: ZenTheme.accentGreen),
                   ),
                   isDense: true,
                 ),
@@ -840,8 +929,9 @@ class _LocalDataPanel extends StatelessWidget {
                     label: const Text('保存目录'),
                     onPressed: onSaveDataDirectory,
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: ZenTheme.interactiveBrown,
-                      side: const BorderSide(color: ZenTheme.borderButton),
+                      foregroundColor: ZenTheme.accentGreen,
+                      side: const BorderSide(color: ZenTheme.accentGreen),
+                      minimumSize: const Size(40, 40),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -907,7 +997,7 @@ class _DataPathRow extends StatelessWidget {
             style: const TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w600,
-              color: ZenTheme.interactiveBrown,
+              color: ZenTheme.textHeading,
             ),
           ),
         ),
@@ -944,10 +1034,10 @@ class _BackupMigrationPanel extends StatelessWidget {
     final currentPreview = preview;
 
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(ZenTheme.cardPadding),
       decoration: BoxDecoration(
         color: ZenTheme.backgroundCard,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
         border: Border.all(color: ZenTheme.borderCard),
       ),
       child: Column(
@@ -956,9 +1046,9 @@ class _BackupMigrationPanel extends StatelessWidget {
           const Text(
             '迁移导入',
             style: TextStyle(
-              fontSize: 13,
+              fontSize: 14,
               fontWeight: FontWeight.w600,
-              color: ZenTheme.interactiveBrown,
+              color: ZenTheme.textHeading,
             ),
           ),
           const SizedBox(height: 8),
@@ -970,8 +1060,7 @@ class _BackupMigrationPanel extends StatelessWidget {
           TextField(
             controller: controller,
             decoration: InputDecoration(
-              hintText:
-                  r'Documents\zendiary_backups\zendiary_backup_....json',
+              hintText: r'Documents\zendiary_backups\zendiary_backup_....json',
               prefixIcon: Icon(
                 Icons.description_outlined,
                 size: 18,
@@ -980,16 +1069,16 @@ class _BackupMigrationPanel extends StatelessWidget {
               filled: true,
               fillColor: ZenTheme.backgroundMuted,
               border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
                 borderSide: const BorderSide(color: ZenTheme.borderCard),
               ),
               enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
                 borderSide: const BorderSide(color: ZenTheme.borderCard),
               ),
               focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-                borderSide: const BorderSide(color: ZenTheme.interactiveBrown),
+                borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
+                borderSide: const BorderSide(color: ZenTheme.accentGreen),
               ),
               isDense: true,
             ),
@@ -1008,8 +1097,9 @@ class _BackupMigrationPanel extends StatelessWidget {
                 label: Text(isPreviewing ? '预览中...' : '预览文件'),
                 onPressed: isPreviewing || isImporting ? null : onPreview,
                 style: OutlinedButton.styleFrom(
-                  foregroundColor: ZenTheme.interactiveBrown,
-                  side: const BorderSide(color: ZenTheme.borderButton),
+                  foregroundColor: ZenTheme.accentGreen,
+                  side: const BorderSide(color: ZenTheme.accentGreen),
+                  minimumSize: const Size(40, 40),
                 ),
               ),
               const SizedBox(width: 10),
@@ -1029,8 +1119,9 @@ class _BackupMigrationPanel extends StatelessWidget {
                     ? null
                     : onImport,
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: ZenTheme.interactiveBrown,
+                  backgroundColor: ZenTheme.accentGreen,
                   foregroundColor: ZenTheme.contentOnAccent,
+                  minimumSize: const Size(40, 40),
                 ),
               ),
             ],
@@ -1062,7 +1153,7 @@ class _BackupPreviewCard extends StatelessWidget {
         color: preview.isZenDiaryBackup
             ? ZenTheme.backgroundWarm
             : ZenTheme.statusOverdueBg,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
         border: Border.all(
           color: preview.isZenDiaryBackup
               ? ZenTheme.interactivePressed
@@ -1080,7 +1171,7 @@ class _BackupPreviewCard extends StatelessWidget {
                     : Icons.error_outline,
                 size: 18,
                 color: preview.isZenDiaryBackup
-                    ? ZenTheme.interactiveBrown
+                    ? ZenTheme.accentGreen
                     : ZenTheme.statusError,
               ),
               const SizedBox(width: 8),
@@ -1091,7 +1182,7 @@ class _BackupPreviewCard extends StatelessWidget {
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                     color: preview.isZenDiaryBackup
-                        ? ZenTheme.interactiveBrown
+                        ? ZenTheme.accentGreen
                         : ZenTheme.statusErrorStrong,
                   ),
                 ),
@@ -1153,10 +1244,7 @@ class _PreviewRow extends StatelessWidget {
             width: 64,
             child: Text(
               label,
-              style: const TextStyle(
-                fontSize: 12,
-                color: ZenTheme.interactiveBrown,
-              ),
+              style: const TextStyle(fontSize: 12, color: ZenTheme.textHeading),
             ),
           ),
           Expanded(
@@ -1183,11 +1271,7 @@ class _SectionHeader extends StatelessWidget {
       children: [
         Text(
           title,
-          style: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-            color: ZenTheme.interactiveBrown,
-          ),
+          style: ZenTheme.headingSection.copyWith(fontWeight: FontWeight.w600),
         ),
         const Spacer(),
         ?trailing,
@@ -1223,7 +1307,7 @@ class _ZenField extends StatelessWidget {
           style: const TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w500,
-            color: ZenTheme.interactiveBrown,
+            color: ZenTheme.textHeading,
           ),
         ),
         const SizedBox(height: 6),
@@ -1243,16 +1327,16 @@ class _ZenField extends StatelessWidget {
             filled: true,
             fillColor: ZenTheme.backgroundMuted,
             border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
               borderSide: const BorderSide(color: ZenTheme.borderCard),
             ),
             enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
               borderSide: const BorderSide(color: ZenTheme.borderCard),
             ),
             focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(8),
-              borderSide: const BorderSide(color: ZenTheme.interactiveBrown),
+              borderRadius: BorderRadius.circular(ZenTheme.radiusInput),
+              borderSide: const BorderSide(color: ZenTheme.accentGreen),
             ),
             isDense: true,
             contentPadding: const EdgeInsets.symmetric(
@@ -1288,23 +1372,19 @@ class _PresetChip extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           decoration: BoxDecoration(
             color: isSelected
-                ? ZenTheme.interactiveBrown
+                ? ZenTheme.interactivePressed
                 : ZenTheme.backgroundCard,
             border: Border.all(
-              color: isSelected
-                  ? ZenTheme.interactiveBrown
-                  : ZenTheme.borderCard,
+              color: isSelected ? ZenTheme.accentGreen : ZenTheme.borderCard,
             ),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(ZenTheme.radiusMd),
           ),
           child: Text(
             preset.name,
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w500,
-              color: isSelected
-                  ? ZenTheme.contentOnAccent
-                  : ZenTheme.textHeading,
+              color: ZenTheme.textHeading,
             ),
           ),
         ),
@@ -1320,68 +1400,23 @@ class _ModelReference extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: ZenTheme.backgroundWarm,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
       ),
       child: const Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '推荐模型参考',
+            '对话与操作能力',
             style: TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w600,
-              color: ZenTheme.interactiveBrown,
-            ),
-          ),
-          SizedBox(height: 8),
-          _ModelRow('DeepSeek', 'deepseek-chat', '适合分类和摘要'),
-          _ModelRow('Qwen', 'qwen-turbo', '速度快，适合轻量使用'),
-          _ModelRow('Qwen', 'qwen-plus', '质量更好'),
-        ],
-      ),
-    );
-  }
-}
-
-class _ModelRow extends StatelessWidget {
-  final String vendor;
-  final String model;
-  final String desc;
-
-  const _ModelRow(this.vendor, this.model, this.desc);
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 3,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-            decoration: BoxDecoration(
-              color: ZenTheme.interactivePressed,
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
-              vendor,
-              style: const TextStyle(
-                fontSize: 10,
-                color: ZenTheme.interactiveBrown,
-              ),
-            ),
-          ),
-          Text(
-            model,
-            style: const TextStyle(
-              fontSize: 12,
-              fontFamily: 'monospace',
               color: ZenTheme.textHeading,
             ),
           ),
-          Text(desc, style: TextStyle(fontSize: 11, color: ZenTheme.textMuted)),
+          SizedBox(height: 8),
+          Text(
+            '使用你选择的模型，不自动切换成轻量模型；服务需要支持兼容 Chat Completions 的 Function Calling。AI 会按指令查询或修改工作区，API Key 不会进入聊天记录。',
+          ),
         ],
       ),
     );
@@ -1399,8 +1434,8 @@ class _TestResultBanner extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: isOk ? ZenTheme.statusSuccessLightBg : ZenTheme.statusOverdueBg,
-        borderRadius: BorderRadius.circular(8),
+        color: isOk ? ZenTheme.backgroundCard : ZenTheme.statusOverdueBg,
+        borderRadius: BorderRadius.circular(ZenTheme.radiusMd),
         border: Border.all(
           color: isOk
               ? ZenTheme.statusSuccessBorder
@@ -1417,7 +1452,7 @@ class _TestResultBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              isOk ? '连接成功，AI 已准备就绪' : result,
+              isOk ? '工具调用与结果回传测试通过，AI 已准备就绪' : result,
               style: TextStyle(
                 fontSize: 13,
                 color: isOk

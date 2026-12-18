@@ -123,6 +123,11 @@ class AiParsedIntent {
   final int? commandDays;
   final DateTime? todoDeadline;
   final DateTime? scheduledAt;
+
+  /// A concrete notification time requested by the user. This is deliberately
+  /// separate from [scheduledAt]: asking to be reminded at a time does not
+  /// reserve that time as a focused-work slot.
+  final DateTime? reminderAt;
   final TaskKind taskKind;
   final DateTime? attentionDate;
   final DateTime? todoOpensAt;
@@ -146,6 +151,7 @@ class AiParsedIntent {
     this.commandDays,
     this.todoDeadline,
     this.scheduledAt,
+    this.reminderAt,
     this.taskKind = TaskKind.ordinary,
     this.attentionDate,
     this.todoOpensAt,
@@ -155,12 +161,15 @@ class AiParsedIntent {
   bool get isDisableFutureCommand => commandType == 'disable_future';
 
   bool get requiresReminderConfirmation {
-    return reminder.enabled &&
-        (reminder.requiresConfirmation ||
-            importance == 'important' ||
-            disturbanceLevel == 'strong' ||
-            reminder.advanceMinutes.length > 1 ||
-            reminder.scheduleType != 'once');
+    if (!reminder.enabled) return false;
+    if (reminder.requiresConfirmation) return true;
+    // A clear instruction is itself authorization. Importance, strong
+    // delivery, multiple lead times and recurrence are not ambiguities.
+    // Confirmation is only useful when there is no real trigger to schedule.
+    return eventTime == null &&
+        scheduledAt == null &&
+        reminderAt == null &&
+        todoDeadline == null;
   }
 
   Map<String, dynamic> get legacyMap => {
@@ -175,6 +184,7 @@ class AiParsedIntent {
     'tags': tags,
     'todo_deadline': todoDeadline?.toIso8601String(),
     'scheduled_at': scheduledAt?.toIso8601String(),
+    'reminder_at': reminderAt?.toIso8601String(),
     'task_kind': taskKind.name,
     'attention_date': attentionDate?.toIso8601String(),
     'opens_at': todoOpensAt?.toIso8601String(),
@@ -258,6 +268,7 @@ class AiParsedIntent {
       commandDays: commandDays == null || commandDays < 1 ? null : commandDays,
       todoDeadline: DateTime.tryParse(json['todo_deadline']?.toString() ?? ''),
       scheduledAt: DateTime.tryParse(json['scheduled_at']?.toString() ?? ''),
+      reminderAt: DateTime.tryParse(json['reminder_at']?.toString() ?? ''),
       taskKind: TaskKind.parse(json['task_kind']),
       attentionDate: DateTime.tryParse(
         json['attention_date']?.toString() ?? '',
@@ -270,7 +281,9 @@ class AiParsedIntent {
     String? category,
     DateTime? eventTime,
     DateTime? eventEndTime,
+    bool clearEventEndTime = false,
     int? durationMinutes,
+    bool clearDurationMinutes = false,
     String? location,
     String? aiSummary,
     String? sentimentReply,
@@ -290,12 +303,18 @@ class AiParsedIntent {
     DateTime? todoOpensAt,
     DateTime? scheduledAt,
     bool clearScheduledAt = false,
+    DateTime? reminderAt,
+    bool clearReminderAt = false,
   }) {
     return AiParsedIntent(
       category: category ?? this.category,
       eventTime: eventTime ?? this.eventTime,
-      eventEndTime: eventEndTime ?? this.eventEndTime,
-      durationMinutes: durationMinutes ?? this.durationMinutes,
+      eventEndTime: clearEventEndTime
+          ? null
+          : eventEndTime ?? this.eventEndTime,
+      durationMinutes: clearDurationMinutes
+          ? null
+          : durationMinutes ?? this.durationMinutes,
       location: location ?? this.location,
       aiSummary: aiSummary ?? this.aiSummary,
       sentimentReply: sentimentReply ?? this.sentimentReply,
@@ -312,6 +331,7 @@ class AiParsedIntent {
           ? null
           : todoDeadline ?? this.todoDeadline,
       scheduledAt: clearScheduledAt ? null : scheduledAt ?? this.scheduledAt,
+      reminderAt: clearReminderAt ? null : reminderAt ?? this.reminderAt,
       taskKind: taskKind ?? this.taskKind,
       attentionDate: attentionDate ?? this.attentionDate,
       todoOpensAt: todoOpensAt ?? this.todoOpensAt,

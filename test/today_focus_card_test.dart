@@ -53,7 +53,7 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('当前安排'), findsOneWidget);
     expect(find.text('当前课程'), findsOneWidget);
-    expect(find.textContaining('地点：BOC R4057'), findsOneWidget);
+    expect(find.textContaining('BOC R4057'), findsOneWidget);
     expect(find.text('接下来'), findsOneWidget);
     await tester.tap(find.text('下一项作业'));
     expect(tapped?.item.id, 'next');

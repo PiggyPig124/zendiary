@@ -17,33 +17,45 @@ class MultiSelectBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       decoration: BoxDecoration(
         color: ZenTheme.backgroundCard,
-        border: const Border(top: BorderSide(color: ZenTheme.borderButton)),
-        boxShadow: [
-          BoxShadow(
-            color: ZenTheme.shadowInk.withValues(alpha: 0.04),
-            blurRadius: 10,
-            offset: const Offset(0, -3),
-          ),
-        ],
+        border: const Border(top: BorderSide(color: ZenTheme.borderCard)),
       ),
-      child: Row(
-        children: [
-          Text(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final label = Text(
             '已选择 $count 项',
             style: ZenTheme.textStyle(
-              fontSize: 13,
+              fontSize: 12,
               fontWeight: FontWeight.w600,
               color: ZenTheme.interactiveBrown,
             ),
-          ),
-          const Spacer(),
-          ...actions,
-          const SizedBox(width: 8),
-          TextButton(onPressed: onCancel, child: const Text('取消')),
-        ],
+          );
+          final buttons = Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              ...actions,
+              TextButton(onPressed: onCancel, child: const Text('取消')),
+            ],
+          );
+          return constraints.maxWidth < 560
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [label, const SizedBox(height: 6), buttons],
+                )
+              : Row(
+                  children: [
+                    label,
+                    const SizedBox(width: 16),
+                    Expanded(child: buttons),
+                  ],
+                );
+        },
       ),
     );
   }

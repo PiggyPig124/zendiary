@@ -6,7 +6,7 @@ import 'package:zendiary/models/reminder_rule.dart';
 import 'package:zendiary/models/todo_task.dart';
 import 'package:zendiary/providers/app_providers.dart';
 import 'package:zendiary/providers/reminder_rule_provider.dart';
-import 'package:zendiary/views/workspace/today_focus_card.dart';
+import 'package:zendiary/views/workspace/today_todo_board.dart';
 import 'package:zendiary/views/workspace/workspace_views.dart';
 
 class _FixedClock extends CurrentTimeNotifier {
@@ -84,12 +84,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Finder focusTitle(WidgetTester tester, String title) => find.descendant(
-    of: find.byType(TodayFocusCard),
-    matching: find.text(title),
-  );
-
-  testWidgets('Today focus follows next/current time and completion changes', (
+  testWidgets('scheduled todos stay in Today without current or next card', (
     tester,
   ) async {
     final todo = TodoTask(
@@ -103,46 +98,26 @@ void main() {
     final todos = _MemoryTodos([todo]);
     await pumpToday(tester, clock: clock, todos: todos);
 
-    expect(focusTitle(tester, todo.title), findsOneWidget);
+    expect(find.byType(TodayTodoBoard), findsOneWidget);
     expect(
       find.descendant(
-        of: find.byType(TodayFocusCard),
-        matching: find.text('接下来'),
+        of: find.byType(TodayTodoBoard),
+        matching: find.text(todo.title),
       ),
       findsOneWidget,
     );
+    expect(find.text('当前安排'), findsNothing);
+    expect(find.text('接下来'), findsNothing);
+    expect(todos.state.single.scheduledAt, start);
 
     clock.setTime(start);
     await tester.pumpAndSettle();
-    expect(focusTitle(tester, todo.title), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(TodayFocusCard),
-        matching: find.text('接下来'),
-      ),
-      findsNothing,
-    );
-
-    await tester.tap(focusTitle(tester, todo.title));
-    await tester.pumpAndSettle();
-    expect(find.text('完成待办'), findsOneWidget);
-    Navigator.of(tester.element(find.text('完成待办'))).pop();
-    await tester.pumpAndSettle();
-
-    todos.toggleTodo(todo.id);
-    await tester.pumpAndSettle();
-    expect(focusTitle(tester, todo.title), findsNothing);
-    expect(todos.state.single.isCompleted, isTrue);
-    expect(
-      find.descendant(
-        of: find.byType(TodayFocusCard),
-        matching: find.text('现在没有安排，按自己的节奏选择下一件事。'),
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('当前安排'), findsNothing);
+    expect(find.text('接下来'), findsNothing);
+    expect(todos.state.single.scheduledAt, start);
   });
 
-  testWidgets('ending a focus interval does not complete its todo', (
+  testWidgets('passing a scheduled interval does not complete its todo', (
     tester,
   ) async {
     final todo = TodoTask(
@@ -156,13 +131,11 @@ void main() {
     final todos = _MemoryTodos([todo]);
     await pumpToday(tester, clock: clock, todos: todos);
 
-    clock.setTime(start);
-    await tester.pumpAndSettle();
-    expect(focusTitle(tester, todo.title), findsOneWidget);
-
     clock.setTime(end);
     await tester.pumpAndSettle();
-    expect(focusTitle(tester, todo.title), findsNothing);
+    expect(find.text('当前安排'), findsNothing);
+    expect(find.text('接下来'), findsNothing);
     expect(todos.state.single.isCompleted, isFalse);
+    expect(todos.state.single.scheduledAt, start);
   });
 }

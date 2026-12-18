@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
@@ -12,6 +13,7 @@ import '../models/diary_entry.dart';
 import '../models/reminder_rule.dart';
 import '../models/todo_task.dart';
 import 'recurrence_service.dart';
+import 'reminder_timing_policy.dart';
 import 'runtime_reminder_service.dart';
 
 typedef NotificationClickCallback = void Function(String? payload);
@@ -115,8 +117,35 @@ class NotificationHealth {
   }
 }
 
+class ReminderPreview {
+  final String title;
+  final DateTime triggerAt;
+  final String? payload;
+  const ReminderPreview(this.title, this.triggerAt, this.payload);
+}
+
+enum ItemReminderDeliveryState {
+  none,
+  scheduled,
+  needsAction,
+  portableTrayOnly,
+}
+
+class ItemReminderStatus {
+  final ItemReminderDeliveryState state;
+  final DateTime? nextFireAt;
+  final String tooltip;
+
+  const ItemReminderStatus({
+    required this.state,
+    this.nextFireAt,
+    required this.tooltip,
+  });
+}
+
 class _DesiredNotification {
   final String key;
+  final String occurrenceKey;
   final int id;
   final String title;
   final String body;
@@ -126,6 +155,7 @@ class _DesiredNotification {
 
   const _DesiredNotification({
     required this.key,
+    required this.occurrenceKey,
     required this.id,
     required this.title,
     required this.body,
@@ -146,6 +176,86 @@ class _DesiredNotification {
 /// 将提醒幂等地同步到操作系统。应用退出后由系统负责触发。
 class SystemNotificationService {
   static const String appName = 'ZenDiary';
+
+  static Future<List<ReminderPreview>> pendingSnoozes({
+    required List<ReminderRule> rules,
+    required List<TodoTask> todos,
+    required List<DiaryEntry> events,
+    required DateTime now,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final registry = _readPortableSnoozeRegistry(prefs);
+    return [
+      for (final entry in registry.values)
+        if (DateTime.tryParse(entry['triggerAt'] ?? '')
+            case final DateTime trigger)
+          if (!trigger.isBefore(now) &&
+              _isSnoozeStillValid(
+                payload: entry['payload'],
+                rules: rules,
+                allRules: rules,
+                todos: {for (final todo in todos) todo.id: todo},
+                events: {for (final event in events) event.id: event},
+                now: now,
+                strictRules: true,
+              ))
+            ReminderPreview(
+              '${entry['title']}（稍后提醒）',
+              trigger,
+              entry['payload'],
+            ),
+    ];
+  }
+
+  /// Uses exactly the scheduler's target, recurrence and advance rules.
+  /// A preview describes configured times, never proof of OS delivery.
+  static List<ReminderPreview> preview({
+    required List<ReminderRule> rules,
+    required List<TodoTask> todos,
+    required List<DiaryEntry> events,
+    required DateTime from,
+    String? targetType,
+    String? targetId,
+  }) {
+    final effectiveRules = [...rules];
+    if (isPortableWindows) {
+      effectiveRules.addAll(
+        RuntimeReminderService.timelineFallbackRules(
+          events,
+          ignoredEntryIds: rules
+              .where((r) => r.targetType == 'event' && r.targetId != null)
+              .map((r) => r.targetId!)
+              .toSet(),
+        ),
+      );
+    }
+    final items = _buildDesired(
+      rules: effectiveRules,
+      todos: todos,
+      events: events,
+      now: from,
+    );
+    final matches = effectiveRules
+        .where(
+          (rule) =>
+              (targetType == null || rule.targetType == targetType) &&
+              (targetId == null || rule.targetId == targetId),
+        )
+        .map((r) => r.id)
+        .toSet();
+    final result = <ReminderPreview>[];
+    for (final item in items) {
+      if (item.triggerAt.isBefore(from)) continue;
+      if ((targetId != null || targetType != null) &&
+          !matches.any((id) => item.key.startsWith('$id|'))) {
+        continue;
+      }
+      result.add(ReminderPreview(item.title, item.triggerAt, item.payload));
+    }
+    result.sort((a, b) => a.triggerAt.compareTo(b.triggerAt));
+    return result;
+  }
+
   // Keep the OS queue useful when a student has several daily habits. The
   // app reconciles on launch and after edits, so a rolling window is enough
   // while avoiding hundreds of alarms per rule.
@@ -156,7 +266,8 @@ class SystemNotificationService {
       'zendiary_runtime_fired_notification_registry_v1';
   static const String _portableSnoozeRegistryKey =
       'zendiary_portable_snooze_registry_v1';
-  static const String _channelId = 'zendiary_reminders';
+  static const String _snoozeBody = '这是你稍后再提醒的事项';
+  static const String _channelId = 'zendiary_reminders_silent_v2';
   static const String _channelName = 'ZenDiary 提醒';
   static const String _timeZoneName = 'Asia/Hong_Kong';
   static final FlutterLocalNotificationsPlugin _plugin =
@@ -173,17 +284,71 @@ class SystemNotificationService {
     _plugin,
   );
 
-  static const NotificationDetails _details = NotificationDetails(
-    android: AndroidNotificationDetails(
+  static final NotificationDetails _details = NotificationDetails(
+    android: const AndroidNotificationDetails(
       _channelId,
       _channelName,
       channelDescription: '课程开始与作业截止提醒',
       importance: Importance.high,
       priority: Priority.high,
+      playSound: false,
+      enableVibration: false,
       category: AndroidNotificationCategory.reminder,
     ),
-    windows: WindowsNotificationDetails(),
+    windows: WindowsNotificationDetails(
+      audio: WindowsNotificationAudio.silent(),
+    ),
   );
+
+  @visibleForTesting
+  static NotificationDetails get notificationDetailsForTesting => _details;
+
+  static ItemReminderStatus statusForItem({
+    required String targetType,
+    required String targetId,
+    required List<ReminderRule> rules,
+    required List<TodoTask> todos,
+    required List<DiaryEntry> events,
+    required DateTime now,
+    NotificationHealth? health,
+  }) {
+    final upcoming = preview(
+      rules: rules,
+      todos: todos,
+      events: events,
+      from: now,
+      targetType: targetType,
+      targetId: targetId,
+    );
+    final nextFireAt = upcoming.isEmpty ? null : upcoming.first.triggerAt;
+    if (nextFireAt == null) {
+      return const ItemReminderStatus(
+        state: ItemReminderDeliveryState.none,
+        nextFireAt: null,
+        tooltip: '未设置后续提醒',
+      );
+    }
+    if (health?.needsAction == true) {
+      return ItemReminderStatus(
+        state: ItemReminderDeliveryState.needsAction,
+        nextFireAt: nextFireAt,
+        tooltip: health!.actionMessage,
+      );
+    }
+    final timeLabel = DateFormat('M/d HH:mm').format(nextFireAt.toLocal());
+    if (isPortableWindows) {
+      return ItemReminderStatus(
+        state: ItemReminderDeliveryState.portableTrayOnly,
+        nextFireAt: nextFireAt,
+        tooltip: '将在 $timeLabel 静默横幅提醒（需保持托盘运行）',
+      );
+    }
+    return ItemReminderStatus(
+      state: ItemReminderDeliveryState.scheduled,
+      nextFireAt: nextFireAt,
+      tooltip: '将在 $timeLabel 静默横幅提醒',
+    );
+  }
 
   static Future<void> setup({NotificationClickCallback? onClick}) async {
     _onClick = onClick ?? _onClick;
@@ -343,6 +508,13 @@ class SystemNotificationService {
       await _requestAndroidPermissionsForActiveReminders();
     }
     final prefs = await SharedPreferences.getInstance();
+    await _pruneSnoozeRegistry(
+      prefs,
+      rules: rules,
+      todos: todos,
+      events: events,
+      now: now,
+    );
     final previous = _readRegistry(prefs);
     final desiredByKey = {for (final item in desired) item.key: item};
 
@@ -396,6 +568,52 @@ class SystemNotificationService {
     for (final rule in rules.where(
       (item) => item.isActive && item.disturbanceLevel != 'silent',
     )) {
+      if (rule.isCustomReminder) {
+        final todo = todoById[rule.targetId];
+        final event = eventById[rule.targetId];
+        if (rule.targetType == 'todo' &&
+            (todo == null || todo.isCompleted || todo.isArchived)) {
+          continue;
+        }
+        if (rule.targetType == 'event' &&
+            (event == null || event.isCompleted || event.isArchived)) {
+          continue;
+        }
+        final occurrences = RecurrenceService.occurrencesBetween(
+          rule,
+          now.subtract(RuntimeReminderService.defaultGraceWindow),
+          _isRecurringSchedule(rule.scheduleType)
+              ? _recurringHorizon(now, rule.endDate)
+              : rule.anchorTime?.add(const Duration(days: 1)) ?? now,
+        );
+        for (final occurrence in occurrences) {
+          for (final advance in ReminderTimingPolicy.advancesFor(rule)) {
+            final trigger = occurrence.scheduledTime.subtract(
+              Duration(minutes: advance),
+            );
+            if (trigger.isBefore(
+              now.subtract(RuntimeReminderService.defaultGraceWindow),
+            )) {
+              continue;
+            }
+            final key = _key(rule.id, occurrence.originalTime, advance);
+            desired.add(
+              _DesiredNotification(
+                key: key,
+                occurrenceKey: _occurrenceKey(rule.id, occurrence.originalTime),
+                id: stableNotificationId(key),
+                title: rule.title,
+                body:
+                    '提醒时间：${DateFormat('M月d日 HH:mm').format(occurrence.scheduledTime)}',
+                triggerAt: trigger,
+                showImmediately: !trigger.isAfter(now),
+                payload: _payloadForOccurrence(key, occurrence.scheduledTime),
+              ),
+            );
+          }
+        }
+        continue;
+      }
       if (rule.targetType == 'todo') {
         final todo = todoById[rule.targetId];
         final recurring = _isRecurringSchedule(rule.scheduleType);
@@ -409,9 +627,7 @@ class SystemNotificationService {
           continue;
         }
         if (recurring) {
-          final advances = rule.advanceMinutes.isEmpty
-              ? const [60]
-              : rule.advanceMinutes;
+          final advances = ReminderTimingPolicy.advancesFor(rule);
           final endDate = rule.endDate;
           final horizon = _recurringHorizon(now, endDate);
           final occurrences = RecurrenceService.occurrencesBetween(
@@ -423,7 +639,12 @@ class SystemNotificationService {
             // A recurring task completed before the app was reopened should
             // not replay its already-finished occurrence. Keep future
             // occurrences scheduled as usual.
-            if (todo.isCompleted && !occurrence.scheduledTime.isAfter(now)) {
+            if (todo.isCompleted &&
+                (!occurrence.scheduledTime.isAfter(now) ||
+                    _completedOnOccurrenceDate(
+                      todo,
+                      occurrence.scheduledTime,
+                    ))) {
               continue;
             }
             for (final advance in advances) {
@@ -440,6 +661,10 @@ class SystemNotificationService {
               desired.add(
                 _DesiredNotification(
                   key: key,
+                  occurrenceKey: _occurrenceKey(
+                    rule.id,
+                    occurrence.originalTime,
+                  ),
                   id: stableNotificationId(key),
                   title: todo.title,
                   body:
@@ -457,42 +682,53 @@ class SystemNotificationService {
           }
           continue;
         }
-        // Deadline reminders follow the due date; user-created execution
-        // reminders follow the planned work time. An execution reminder has
-        // no valid trigger while a task is unscheduled; it must not silently
-        // turn into a second deadline reminder.
+        // Opening, deadline and user-created execution reminders coexist for
+        // one todo. Each follows its own lifecycle timestamp. The todo is the
+        // source of truth for the generated opening/deadline roles: an older
+        // rule anchor can survive an imported backup or a missed edit sync.
         final isExecutionReminder = rule.note == '事项提醒';
+        final isOpeningReminder = rule.note == '开放提醒';
         final anchor = isExecutionReminder
             ? todo.scheduledAt
-            : (rule.anchorTime ?? todo.deadline);
-        // A short look-back makes a reminder useful when the student reopens
-        // the app just after the planned start/deadline. Older one-off
-        // reminders are intentionally ignored instead of replaying stale
-        // notifications indefinitely.
-        if (anchor == null ||
-            anchor.isBefore(
-              now.subtract(RuntimeReminderService.defaultGraceWindow),
-            )) {
+            : isOpeningReminder
+            ? todo.opensAt
+            : todo.deadline;
+        // Once the assignment is no longer available, an opening cue is no
+        // longer actionable. Keep this aligned with the portable runtime
+        // guard so packaged and tray delivery do not disagree at a boundary.
+        if (isOpeningReminder &&
+            todo.deadline != null &&
+            !now.isBefore(todo.deadline!)) {
           continue;
         }
-        final advances = rule.advanceMinutes.isEmpty
-            ? const [60]
-            : rule.advanceMinutes;
+        final recoveryWindow = isOpeningReminder
+            ? RuntimeReminderService.openingRecoveryWindow
+            : RuntimeReminderService.defaultGraceWindow;
+        // A short look-back makes a reminder useful when the student reopens
+        // the app just after the planned start/deadline. Opening reminders
+        // have a longer, bounded recovery window because the task can remain
+        // actionable while the app is asleep; execution/deadline reminders
+        // retain the shorter window to avoid replaying stale notifications.
+        if (anchor == null || anchor.isBefore(now.subtract(recoveryWindow))) {
+          continue;
+        }
+        final advances = ReminderTimingPolicy.advancesFor(rule);
         for (final advance in advances) {
           final trigger = anchor.subtract(Duration(minutes: advance));
-          if (trigger.isBefore(
-            now.subtract(RuntimeReminderService.defaultGraceWindow),
-          )) {
+          if (trigger.isBefore(now.subtract(recoveryWindow))) {
             continue;
           }
           final key = _key(rule.id, anchor, advance);
           desired.add(
             _DesiredNotification(
               key: key,
+              occurrenceKey: _occurrenceKey(rule.id, anchor),
               id: stableNotificationId(key),
               title: todo.title,
               body: isExecutionReminder
                   ? (advance == 0 ? '计划现在开始' : '计划将在 $advance 分钟后开始')
+                  : isOpeningReminder
+                  ? (advance == 0 ? '现在开放，可以开始完成' : '$advance 分钟后开放')
                   : (advance == 0 ? '作业现在截止' : '作业将在 $advance 分钟后截止'),
               triggerAt: trigger,
               showImmediately: !trigger.isAfter(now),
@@ -529,9 +765,7 @@ class SystemNotificationService {
         continue;
       }
 
-      final advances = rule.advanceMinutes.isEmpty
-          ? const [10]
-          : rule.advanceMinutes;
+      final advances = ReminderTimingPolicy.advancesFor(rule);
       final endDate = rule.endDate;
       final horizon = _isRecurringSchedule(rule.scheduleType)
           ? _recurringHorizon(now, endDate)
@@ -569,6 +803,7 @@ class SystemNotificationService {
           desired.add(
             _DesiredNotification(
               key: key,
+              occurrenceKey: _occurrenceKey(rule.id, occurrence.originalTime),
               id: stableNotificationId(key),
               title: occurrence.override?.newContent ?? rule.title,
               body:
@@ -585,7 +820,25 @@ class SystemNotificationService {
         }
       }
     }
-    return desired;
+    return _coalesceLateNotifications(desired);
+  }
+
+  static List<_DesiredNotification> _coalesceLateNotifications(
+    List<_DesiredNotification> desired,
+  ) {
+    final latestLate = <String, _DesiredNotification>{};
+    for (final item in desired) {
+      if (!item.showImmediately) continue;
+      final previous = latestLate[item.occurrenceKey];
+      if (previous == null || item.triggerAt.isAfter(previous.triggerAt)) {
+        latestLate[item.occurrenceKey] = item;
+      }
+    }
+    if (latestLate.isEmpty) return desired;
+    return desired.where((item) {
+      if (!item.showImmediately) return true;
+      return identical(latestLate[item.occurrenceKey], item);
+    }).toList();
   }
 
   static DateTime _recurringHorizon(DateTime now, DateTime? endDate) {
@@ -602,6 +855,17 @@ class SystemNotificationService {
       59,
     );
     return explicit.isBefore(rolling) ? explicit : rolling;
+  }
+
+  static bool _completedOnOccurrenceDate(
+    TodoTask todo,
+    DateTime occurrenceTime,
+  ) {
+    final completedAt = todo.completedAt;
+    if (completedAt == null) return false;
+    return calendarDate(
+      completedAt.toLocal(),
+    ).isAtSameMomentAs(calendarDate(occurrenceTime.toLocal()));
   }
 
   static Map<String, String> _readRegistry(SharedPreferences prefs) {
@@ -633,8 +897,9 @@ class SystemNotificationService {
     if (!_initialized) await setup();
     final current = now ?? DateTime.now();
     // `rules` is normally the active subset used for actual notifications.
-    // Fallback events must also respect disabled/paused/archived rules;
-    // otherwise opting out would silently create a synthetic 10-minute cue.
+    // Any persisted event reminder, including a custom one, owns the user's
+    // notification choice. Only bare events get a synthetic 10-minute cue.
+    // Include disabled/paused/archived rules so opting out stays respected.
     final knownEventRuleIds = (allRules ?? rules)
         .where((rule) => rule.targetType == 'event' && rule.targetId != null)
         .map((rule) => rule.targetId!)
@@ -654,7 +919,8 @@ class SystemNotificationService {
                   rule.targetId != null &&
                   (archivedEventIds.contains(rule.targetId) ||
                       (completedOneOffEventIds.contains(rule.targetId) &&
-                          !_isRecurringSchedule(rule.scheduleType)))),
+                          (rule.isCustomReminder ||
+                              !_isRecurringSchedule(rule.scheduleType))))),
         )
         .toList();
     final fallbackRules = RuntimeReminderService.timelineFallbackRules(
@@ -664,6 +930,12 @@ class SystemNotificationService {
     final todoScheduledAt = <String, DateTime?>{
       for (final todo in todos) todo.id: todo.scheduledAt,
     };
+    final todoOpeningAt = <String, DateTime?>{
+      for (final todo in todos) todo.id: todo.opensAt,
+    };
+    final todoDeadlines = <String, DateTime?>{
+      for (final todo in todos) todo.id: todo.deadline,
+    };
     final eventTimes = <String, DateTime?>{
       for (final event in events) event.id: event.eventTime,
     };
@@ -671,19 +943,24 @@ class SystemNotificationService {
       [...effectiveRules, ...fallbackRules],
       current,
       completedTodoIds: todos
-          .where(
-            (todo) =>
-                todo.isCompleted ||
-                todo.isArchived ||
-                todo.validationMessage != null,
-          )
+          .where((todo) => todo.isCompleted || todo.isArchived)
           .map((todo) => todo.id)
           .toSet(),
+      invalidTodoIds: todos
+          .where((todo) => todo.validationMessage != null)
+          .map((todo) => todo.id)
+          .toSet(),
+      knownTodoIds: todos.map((todo) => todo.id).toSet(),
       todoScheduledAt: todoScheduledAt,
+      todoOpeningAt: todoOpeningAt,
+      todoDeadlines: todoDeadlines,
       eventTimes: eventTimes,
+      knownEventIds: events.map((event) => event.id).toSet(),
     );
     final prefs = await SharedPreferences.getInstance();
     final snoozes = _readPortableSnoozeRegistry(prefs);
+    final todoById = {for (final todo in todos) todo.id: todo};
+    final eventById = {for (final event in events) event.id: event};
     var shown = 0;
 
     // Portable Windows cannot ask the OS to persist a future toast, but the
@@ -694,6 +971,17 @@ class SystemNotificationService {
       final triggerAt = DateTime.tryParse(value['triggerAt'] ?? '');
       return triggerAt == null || triggerAt.isBefore(snoozeCutoff);
     });
+    snoozes.removeWhere(
+      (_, value) => !_isSnoozeStillValid(
+        payload: value['payload'],
+        rules: rules,
+        allRules: allRules,
+        todos: todoById,
+        events: eventById,
+        now: current,
+        strictRules: allRules != null,
+      ),
+    );
     final dueSnoozes = <String, Map<String, String>>{};
     for (final entry in snoozes.entries) {
       final triggerAt = DateTime.tryParse(entry.value['triggerAt'] ?? '');
@@ -705,7 +993,7 @@ class SystemNotificationService {
       await _adapter.show(
         id: stableNotificationId('portable-snooze|${entry.key}'),
         title: snooze['title'] ?? appName,
-        body: snooze['body'] ?? '稍后再次提醒',
+        body: _snoozeBody,
         payload: snooze['payload'],
       );
       snoozes.remove(entry.key);
@@ -724,27 +1012,29 @@ class SystemNotificationService {
 
     if (hits.isEmpty) return shown;
 
-    final todoById = {for (final todo in todos) todo.id: todo};
     for (final hit in hits) {
       if (fired.containsKey(hit.key)) continue;
       final todo = hit.rule.targetType == 'todo'
           ? todoById[hit.rule.targetId]
           : null;
-      final title = todo?.title ?? hit.rule.title;
+      final title = hit.rule.isCustomReminder
+          ? hit.rule.title
+          : todo?.title ?? hit.rule.title;
       final isTodoExecution =
           hit.rule.targetType == 'todo' && hit.rule.note == '事项提醒';
-      final isTodoDeadline = hit.rule.targetType == 'todo' && !isTodoExecution;
-      final body = hit.advanceMinutes == 0
-          ? isTodoExecution
-                ? '计划现在开始'
-                : isTodoDeadline
-                ? '作业现在截止'
-                : '现在开始'
-          : isTodoExecution
-          ? '计划将在 ${hit.advanceMinutes} 分钟后开始'
-          : isTodoDeadline
-          ? '作业将在 ${hit.advanceMinutes} 分钟后截止'
-          : '${hit.advanceMinutes} 分钟后开始';
+      final isTodoOpening =
+          hit.rule.targetType == 'todo' && hit.rule.note == '开放提醒';
+      final isTodoDeadline =
+          hit.rule.targetType == 'todo' && !isTodoExecution && !isTodoOpening;
+      final body = hit.rule.isCustomReminder
+          ? '提醒时间：${DateFormat('M月d日 HH:mm').format(hit.occurrenceTime)}'
+          : _runtimeReminderBody(
+              hit: hit,
+              now: current,
+              isTodoExecution: isTodoExecution,
+              isTodoOpening: isTodoOpening,
+              isTodoDeadline: isTodoDeadline,
+            );
       await _adapter.show(
         id: stableNotificationId('runtime|${hit.key}'),
         title: title,
@@ -803,8 +1093,256 @@ class SystemNotificationService {
     await prefs.setString(_portableSnoozeRegistryKey, jsonEncode(registry));
   }
 
+  static Future<void> _pruneSnoozeRegistry(
+    SharedPreferences prefs, {
+    required List<ReminderRule> rules,
+    required List<TodoTask> todos,
+    required List<DiaryEntry> events,
+    required DateTime now,
+  }) async {
+    final registry = _readPortableSnoozeRegistry(prefs);
+    if (registry.isEmpty) return;
+    final todoById = {for (final todo in todos) todo.id: todo};
+    final eventById = {for (final event in events) event.id: event};
+    final cutoff = now.subtract(const Duration(days: 7));
+    final invalidKeys = <String>[];
+    for (final entry in registry.entries) {
+      final triggerAt = DateTime.tryParse(entry.value['triggerAt'] ?? '');
+      final valid =
+          triggerAt != null &&
+          !triggerAt.isBefore(cutoff) &&
+          _isSnoozeStillValid(
+            payload: entry.value['payload'],
+            rules: rules,
+            allRules: null,
+            todos: todoById,
+            events: eventById,
+            now: now,
+            strictRules: true,
+          );
+      if (!valid) invalidKeys.add(entry.key);
+    }
+    if (invalidKeys.isEmpty) return;
+    for (final key in invalidKeys) {
+      registry.remove(key);
+      // Portable snoozes are consumed by the registry loop and do not have
+      // an OS-level future request to cancel. Packaged snoozes do.
+      if (!isPortableWindows) {
+        await _adapter.cancel(stableNotificationId(key));
+      }
+    }
+    await _writePortableSnoozeRegistry(prefs, registry);
+  }
+
+  /// Validates a temporary reminder against the current source state. A
+  /// snooze is intentionally tied to one occurrence, so a completed
+  /// recurring item only invalidates an occurrence that is already due; a
+  /// later occurrence can still be nudged.
+  static bool _isSnoozeStillValid({
+    required String? payload,
+    required List<ReminderRule> rules,
+    required List<ReminderRule>? allRules,
+    required Map<String, TodoTask> todos,
+    required Map<String, DiaryEntry> events,
+    required DateTime now,
+    bool strictRules = false,
+  }) {
+    if (payload == null || payload.isEmpty) return false;
+    final occurrence = notificationDateFromPayload(payload);
+
+    final timelineEventId = _timelineEventId(payload, events.keys);
+    if (payload.startsWith('timeline:') && timelineEventId == null) {
+      return false;
+    }
+    if (timelineEventId != null) {
+      final event = events[timelineEventId];
+      if (event == null || event.isArchived || event.isCompleted) return false;
+      final linkedRules = (allRules ?? rules)
+          .where(
+            (rule) =>
+                rule.targetType == 'event' && rule.targetId == timelineEventId,
+          )
+          .toList();
+      if (linkedRules.isNotEmpty && !linkedRules.any((rule) => rule.isActive)) {
+        return false;
+      }
+      // A timeline snooze is only actionable while the source still has the
+      // exact event time it was created for. Clearing the time removes the
+      // timeline item from the reminder surface, so an old snooze must not
+      // survive merely because the entry itself still exists.
+      if (event.eventTime == null || occurrence == null) return false;
+      return event.eventTime!.isAtSameMomentAs(occurrence);
+    }
+
+    final ruleId = _ruleIdFromPayload(payload);
+    if (ruleId == null) return !strictRules;
+    ReminderRule? rule;
+    for (final candidate in rules) {
+      if (candidate.id == ruleId) {
+        rule = candidate;
+        break;
+      }
+    }
+    ReminderRule? allRule;
+    if (allRules != null) {
+      for (final candidate in allRules) {
+        if (candidate.id == ruleId) {
+          allRule = candidate;
+          break;
+        }
+      }
+    }
+    if (rule == null) {
+      if (allRule == null) return !strictRules && allRules == null;
+      if (!allRule.isActive) return false;
+      rule = allRule;
+    }
+    if (!rule.isActive || rule.disturbanceLevel == 'silent') return false;
+
+    if (rule.isCustomReminder) {
+      if (rule.targetType == 'todo') {
+        final target = todos[rule.targetId];
+        if (target == null || target.isArchived || target.isCompleted) {
+          return false;
+        }
+      }
+      if (rule.targetType == 'event') {
+        final target = events[rule.targetId];
+        if (target == null || target.isArchived || target.isCompleted) {
+          return false;
+        }
+      }
+      if (occurrence == null) return false;
+      return _isRecurringSchedule(rule.scheduleType)
+          ? _recurrenceContains(rule, occurrence)
+          : rule.anchorTime?.isAtSameMomentAs(occurrence) == true;
+    }
+
+    final recurring = _isRecurringSchedule(rule.scheduleType);
+    if (rule.targetType == 'todo') {
+      final targetId = rule.targetId;
+      if (targetId == null) return false;
+      final todo = todos[targetId];
+      if (todo == null || todo.isArchived || todo.validationMessage != null) {
+        return false;
+      }
+      if (!recurring && todo.isCompleted) return false;
+      if (recurring &&
+          todo.isCompleted &&
+          (occurrence == null ||
+              !calendarDate(occurrence).isAfter(calendarDate(now)))) {
+        return false;
+      }
+      if (occurrence == null) return true;
+      if (recurring) {
+        return _recurrenceContains(rule, occurrence);
+      }
+      final anchor = _todoSnoozeAnchor(rule, todo);
+      return anchor != null && anchor.isAtSameMomentAs(occurrence);
+    }
+
+    if (rule.targetType != 'event' || rule.targetId == null) return true;
+    final event = events[rule.targetId];
+    if (event == null || event.isArchived) return false;
+    if (event.isCompleted && !recurring) return false;
+    if (occurrence == null) return true;
+    if (recurring) {
+      return _recurrenceContains(rule, occurrence) &&
+          !_completedRecurringOccurrence(rule, occurrence);
+    }
+    return event.eventTime != null &&
+        event.eventTime!.isAtSameMomentAs(occurrence);
+  }
+
+  static DateTime? _todoSnoozeAnchor(ReminderRule rule, TodoTask todo) {
+    if (rule.note == '事项提醒') return todo.scheduledAt;
+    if (rule.note == '开放提醒') return todo.opensAt;
+    return todo.deadline;
+  }
+
+  static bool _recurrenceContains(ReminderRule rule, DateTime occurrence) {
+    final values = RecurrenceService.occurrencesBetween(
+      rule,
+      occurrence.subtract(const Duration(seconds: 1)),
+      occurrence.add(const Duration(seconds: 1)),
+    );
+    return values.any(
+      (value) => value.scheduledTime.isAtSameMomentAs(occurrence),
+    );
+  }
+
+  static bool _completedRecurringOccurrence(
+    ReminderRule rule,
+    DateTime occurrence,
+  ) {
+    for (final override in rule.overrides) {
+      if (!override.isCompleted) continue;
+      if (override.newTime != null &&
+          override.newTime!.isAtSameMomentAs(occurrence)) {
+        return true;
+      }
+      if (RecurrenceService.isSameDate(override.originalDate, occurrence)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String? _ruleIdFromPayload(String payload) {
+    if (payload.startsWith('timeline:')) return null;
+    final pipe = payload.indexOf('|');
+    if (pipe > 0) return payload.substring(0, pipe);
+    final colon = payload.indexOf(':');
+    if (colon > 0) return payload.substring(0, colon);
+    return payload.isEmpty ? null : payload;
+  }
+
+  static String? _timelineEventId(String payload, Iterable<String> eventIds) {
+    for (final eventId in eventIds) {
+      if (payload.startsWith('timeline:$eventId|') ||
+          payload.startsWith('timeline:$eventId:')) {
+        return eventId;
+      }
+    }
+    return null;
+  }
+
+  static String _runtimeReminderBody({
+    required RuntimeReminderHit hit,
+    required DateTime now,
+    required bool isTodoExecution,
+    required bool isTodoOpening,
+    required bool isTodoDeadline,
+  }) {
+    // Recovery delivery must describe the actual appointment, not the lead
+    // time that was true before the computer slept.
+    if (now.isAfter(hit.fireTime)) {
+      final pattern = hit.occurrenceTime.year == now.year
+          ? 'M月d日 HH:mm'
+          : 'yyyy年M月d日 HH:mm';
+      final time = DateFormat(pattern).format(hit.occurrenceTime);
+      if (isTodoExecution) return '计划时间：$time';
+      if (isTodoOpening) return '开放时间：$time';
+      if (isTodoDeadline) return '截止时间：$time';
+      return '${hit.occurrenceTime.isBefore(now) ? '原定开始' : '开始时间'}：$time';
+    }
+    if (hit.advanceMinutes == 0) {
+      if (isTodoExecution) return '计划现在开始';
+      if (isTodoOpening) return '现在开放，可以开始完成';
+      if (isTodoDeadline) return '作业现在截止';
+      return '现在开始';
+    }
+    if (isTodoExecution) return '计划将在 ${hit.advanceMinutes} 分钟后开始';
+    if (isTodoOpening) return '${hit.advanceMinutes} 分钟后开放';
+    if (isTodoDeadline) return '作业将在 ${hit.advanceMinutes} 分钟后截止';
+    return '${hit.advanceMinutes} 分钟后开始';
+  }
+
   static String _key(String ruleId, DateTime occurrence, int advance) =>
       '$ruleId|${occurrence.toIso8601String()}|$advance';
+
+  static String _occurrenceKey(String ruleId, DateTime occurrence) =>
+      '$ruleId|${occurrence.toIso8601String()}';
 
   static String _payloadForOccurrence(String key, DateTime occurrence) =>
       '$key|occurrence=${occurrence.toIso8601String()}';
@@ -902,7 +1440,7 @@ class SystemNotificationService {
       final registry = _readPortableSnoozeRegistry(prefs);
       registry[key] = {
         'title': title,
-        'body': '${safeDelay.inMinutes} 分钟后再次提醒',
+        'body': _snoozeBody,
         'payload': payload,
         'triggerAt': triggerAt.toIso8601String(),
       };
@@ -913,10 +1451,21 @@ class SystemNotificationService {
     await _adapter.schedule(
       id: stableNotificationId(key),
       title: title,
-      body: '${safeDelay.inMinutes} 分钟后再次提醒',
+      body: _snoozeBody,
       triggerAt: triggerAt,
       payload: payload,
     );
+    // Keep a copy so a later reconciliation can cancel this one-off OS
+    // request when its source todo/event is completed, moved, or disabled.
+    final prefs = await SharedPreferences.getInstance();
+    final registry = _readPortableSnoozeRegistry(prefs);
+    registry[key] = {
+      'title': title,
+      'body': _snoozeBody,
+      'payload': payload,
+      'triggerAt': triggerAt.toIso8601String(),
+    };
+    await _writePortableSnoozeRegistry(prefs, registry);
     return true;
   }
 

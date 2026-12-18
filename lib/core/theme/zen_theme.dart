@@ -6,11 +6,11 @@ class ZenTheme {
   // ═══════════════════════════════════════════════════════════════════════════
 
   // ── 原有基础色（保持向后兼容）──
-  static const Color riceWhite = Color(0xFFFDFCF8);
+  static const Color riceWhite = Color(0xFFF7F8F6);
   static const Color oatmeal = Color(0xFFEAE6DF);
   static const Color lightGrey = Color(0xFFF2F2F2);
   static const Color textPrimary = Color(0xFF2C2C2C);
-  static const Color textSecondary = Color(0xFF7A7A7A);
+  static const Color textSecondary = Color(0xFF6B6C67);
   static const Color accent = Color(0xFF8B9A8B); // A muted matcha green
   static const Color warningOrange = Color(0xFFD69A70);
 
@@ -19,22 +19,22 @@ class ZenTheme {
   static const Color backgroundWarm = Color(0xFFF5F2ED);
   static const Color backgroundCard = Colors.white;
   static const Color backgroundToday = Color(0xFFFFF8ED);
-  static const Color backgroundMuted = Color(0xFFF9F7F4);
+  static const Color backgroundMuted = Color(0xFFF1F4EF);
   static const Color backgroundPale = Color(0xFFFBFDFA);
   static const Color surfaceWarm = Color(0xFFF0EDE8);
 
   // ── 边框系 ──
-  static const Color borderCard = Color(0xFFEDE8E3);
-  static const Color borderSubtle = Color(0xFFE8E1D8);
+  static const Color borderCard = Color(0xFFE6EAE5);
+  static const Color borderSubtle = Color(0xFFE9EDE7);
   static const Color borderWarm = Color(0xFFE4DED5);
   static const Color borderButton = Color(0xFFE0D8CF);
   static const Color borderSage = Color(0xFFDFE6DC);
 
   // ── 文字系 ──
-  static const Color textHeading = Color(0xFF3D3327);
+  static const Color textHeading = Color(0xFF28332C);
   static const Color textBody = textPrimary;
-  static const Color textMuted = Color(0xFF9E8B77);
-  static const Color textCompleted = Color(0xFFB0A89B);
+  static const Color textMuted = Color(0xFF657168);
+  static const Color textCompleted = Color(0xFF706C66);
   static const Color textWeekend = Color(0xFFC4A497);
 
   // ── 交互 / 强调色 ──
@@ -44,7 +44,7 @@ class ZenTheme {
   ); // 新的主交互色 → accentMatcha
   static const Color interactivePressed = Color(0xFFE8E8E0); // 调整为更偏绿的按压态
   static const Color accentMatcha = accent;
-  static const Color accentGreen = Color(0xFF4F7A58);
+  static const Color accentGreen = Color(0xFF416651);
   static const Color accentWarnOrange = warningOrange;
 
   // ── 状态色（文字）──
@@ -94,8 +94,8 @@ class ZenTheme {
   static const double spaceHuge = 32;
 
   // 语义间距
-  static const double cardPadding = 16;
-  static const double sectionGap = 20;
+  static const double cardPadding = 12;
+  static const double sectionGap = 18;
   static const double pagePaddingHorizontal = 28;
   static const double pagePaddingVertical = 14;
   static const double listBottomPadding = 40;
@@ -156,8 +156,8 @@ class ZenTheme {
   // ═══════════════════════════════════════════════════════════════════════════
 
   static const TextStyle headingPage = TextStyle(
-    fontSize: 20,
-    fontWeight: FontWeight.w400,
+    fontSize: 24,
+    fontWeight: FontWeight.w600,
     color: textHeading,
     fontFamily: appFontFamily,
     fontFamilyFallback: fontFallback,
@@ -165,8 +165,8 @@ class ZenTheme {
   );
 
   static const TextStyle headingSection = TextStyle(
-    fontSize: 13,
-    fontWeight: FontWeight.w500,
+    fontSize: 16,
+    fontWeight: FontWeight.w600,
     color: textHeading,
     fontFamily: appFontFamily,
     fontFamilyFallback: fontFallback,
@@ -212,7 +212,7 @@ class ZenTheme {
   static const TextStyle bodyMain = TextStyle(
     fontSize: 14,
     fontWeight: FontWeight.w400,
-    height: 1.55,
+    height: 1.45,
     color: textBody,
     fontFamily: appFontFamily,
     fontFamilyFallback: fontFallback,
@@ -220,7 +220,7 @@ class ZenTheme {
   );
 
   static const TextStyle labelLarge = TextStyle(
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     color: textSecondary,
     fontFamily: appFontFamily,
@@ -238,7 +238,7 @@ class ZenTheme {
   );
 
   static const TextStyle labelSmall = TextStyle(
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     color: textMuted,
     fontFamily: appFontFamily,
@@ -247,7 +247,7 @@ class ZenTheme {
   );
 
   static const TextStyle caption = TextStyle(
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     color: textMuted,
     fontFamily: appFontFamily,
@@ -256,7 +256,7 @@ class ZenTheme {
   );
 
   static const TextStyle chipText = TextStyle(
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: FontWeight.w400,
     color: interactiveBrown,
     fontFamily: appFontFamily,
@@ -334,7 +334,7 @@ class ZenTheme {
       fontFamily: appFontFamily,
       scaffoldBackgroundColor: riceWhite,
       colorScheme: const ColorScheme.light(
-        primary: accent,
+        primary: accentGreen,
         secondary: oatmeal,
         surface: riceWhite,
         error: warningOrange,
@@ -349,8 +349,8 @@ class ZenTheme {
         ),
         bodyLarge: TextStyle(
           color: textPrimary,
-          fontSize: 16,
-          height: 1.6,
+          fontSize: 14,
+          height: 1.45,
           fontWeight: FontWeight.w400,
           fontFamily: appFontFamily,
           fontFamilyFallback: fontFallback,
@@ -359,12 +359,67 @@ class ZenTheme {
         bodyMedium: TextStyle(
           color: textSecondary,
           fontSize: 14,
-          height: 1.5,
+          height: 1.45,
           fontWeight: FontWeight.w400,
           fontFamily: appFontFamily,
           fontFamilyFallback: fontFallback,
           letterSpacing: 0,
         ),
+      ),
+      checkboxTheme: CheckboxThemeData(
+        materialTapTargetSize: MaterialTapTargetSize.padded,
+        visualDensity: VisualDensity.compact,
+        side: const BorderSide(color: textMuted, width: 1.2),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      ),
+      chipTheme: ChipThemeData(
+        labelStyle: labelMedium.copyWith(color: textBody),
+        secondaryLabelStyle: labelMedium.copyWith(color: accentGreen),
+        backgroundColor: backgroundCard,
+        selectedColor: interactivePressed,
+        checkmarkColor: accentGreen,
+        side: const BorderSide(color: borderButton),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? accentGreen
+              : textSecondary,
+        ),
+        trackColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? interactivePressed
+              : backgroundWarm,
+        ),
+        trackOutlineColor: const WidgetStatePropertyAll(borderButton),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          textStyle: const WidgetStatePropertyAll(labelMedium),
+          side: const WidgetStatePropertyAll(BorderSide(color: borderButton)),
+          foregroundColor: WidgetStateProperty.resolveWith(
+            (states) =>
+                states.contains(WidgetState.selected) ? accentGreen : textBody,
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? interactivePressed
+                : transparent,
+          ),
+          minimumSize: const WidgetStatePropertyAll(Size(40, 40)),
+        ),
+      ),
+      dividerTheme: const DividerThemeData(
+        color: borderCard,
+        thickness: 1,
+        space: 16,
+      ),
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        elevation: 0,
+        hoverElevation: 1,
+        focusElevation: 1,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ),
       appBarTheme: const AppBarTheme(
         backgroundColor: riceWhite,
@@ -381,13 +436,23 @@ class ZenTheme {
         ),
       ),
       textButtonTheme: TextButtonThemeData(
-        style: TextButton.styleFrom(textStyle: baseTextStyle),
+        style: TextButton.styleFrom(
+          textStyle: bodyMain,
+          minimumSize: const Size(40, 40),
+        ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(textStyle: baseTextStyle),
+        style: ElevatedButton.styleFrom(
+          textStyle: bodyMain,
+          minimumSize: const Size(40, 40),
+        ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(textStyle: baseTextStyle),
+        style: OutlinedButton.styleFrom(
+          textStyle: bodyMain,
+          minimumSize: const Size(40, 40),
+          side: const BorderSide(color: borderButton),
+        ),
       ),
       cardTheme: CardThemeData(
         color: Colors.white,
@@ -437,6 +502,10 @@ class ZenTheme {
         behavior: SnackBarBehavior.floating,
       ),
       navigationBarTheme: const NavigationBarThemeData(
+        height: 68,
+        labelTextStyle: WidgetStatePropertyAll(
+          TextStyle(fontSize: 11, fontWeight: FontWeight.w500),
+        ),
         backgroundColor: backgroundMuted,
         indicatorColor: interactivePressed,
         elevation: 0,

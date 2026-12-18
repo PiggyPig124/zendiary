@@ -1,6 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hive_flutter/hive_flutter.dart';
-import '../core/database/db_service.dart';
+import '../services/workspace_repository.dart';
 import '../models/notebook_entry.dart';
 
 final notebookListProvider =
@@ -8,10 +7,14 @@ final notebookListProvider =
       NotebookListNotifier.new,
     );
 
-class NotebookListNotifier extends Notifier<List<NotebookEntry>> {
+class NotebookListNotifier extends Notifier<List<NotebookEntry>>
+    with WorkspaceListState<NotebookEntry> {
   @override
-  List<NotebookEntry> build() {
-    final box = Hive.box(DBService.noteBoxName);
+  String recordId(NotebookEntry row) => row.id;
+
+  @override
+  List<NotebookEntry> readStoredRows() {
+    final box = repo.noteBox;
     final List<NotebookEntry> entries = [];
     for (var value in box.values) {
       if (value is Map) {
@@ -23,30 +26,42 @@ class NotebookListNotifier extends Notifier<List<NotebookEntry>> {
     return entries;
   }
 
-  void addNote(NotebookEntry entry) {
-    state = [entry, ...state];
-    Hive.box(DBService.noteBoxName).put(entry.id, entry.toJson());
-  }
+  void addNote(NotebookEntry entry) => repo.runGuardedWrite('create', () {
+    workspaceState = [entry, ...state.where((note) => note.id != entry.id)];
+    repo.putNote(entry);
+  });
 
-  void updateNote(NotebookEntry entry) {
+  /// Used when another record will be removed after creating this note.
+  /// Publish only after storage succeeds, so the source can remain recoverable.
+  Future<void> addNotePersisted(NotebookEntry entry) =>
+      repo.manualWrite('create', () async {
+        await repo.putNote(entry);
+        workspaceState = [entry, ...state.where((note) => note.id != entry.id)];
+      });
+
+  void updateNote(NotebookEntry entry) => repo.runGuardedWrite('update', () {
     final idx = state.indexWhere((e) => e.id == entry.id);
     if (idx == -1) return;
-    state = [...state.sublist(0, idx), entry, ...state.sublist(idx + 1)]
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    Hive.box(DBService.noteBoxName).put(entry.id, entry.toJson());
-  }
+    workspaceState = [
+      ...state.sublist(0, idx),
+      entry,
+      ...state.sublist(idx + 1),
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    repo.putNote(entry);
+  });
 
-  void archiveNote(String id, {bool archived = true}) {
-    final note = state.cast<NotebookEntry?>().firstWhere(
-      (item) => item?.id == id,
-      orElse: () => null,
-    );
-    if (note == null) return;
-    updateNote(note.copyWith(isArchived: archived));
-  }
+  void archiveNote(String id, {bool archived = true}) =>
+      repo.runGuardedWrite('archive', () {
+        final note = state.cast<NotebookEntry?>().firstWhere(
+          (item) => item?.id == id,
+          orElse: () => null,
+        );
+        if (note == null) return;
+        updateNote(note.copyWith(isArchived: archived));
+      });
 
-  void deleteNote(String id) {
-    state = state.where((e) => e.id != id).toList();
-    Hive.box(DBService.noteBoxName).delete(id);
-  }
+  void deleteNote(String id) => repo.runGuardedWrite('delete', () {
+    workspaceState = state.where((e) => e.id != id).toList();
+    repo.deleteNote(id);
+  });
 }

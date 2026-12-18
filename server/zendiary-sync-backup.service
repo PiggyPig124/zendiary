@@ -1,0 +1,16 @@
+[Unit]
+Description=Back up ZenDiary SQLite database
+
+[Service]
+Type=oneshot
+User=zendiary-sync
+Group=zendiary-sync
+ExecStart=/usr/bin/python3 /opt/zendiary-sync/sync_server.py --config /etc/zendiary-sync/config.json --backup
+UMask=0077
+Nice=15
+MemoryMax=96M
+CPUQuota=10%
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/zendiary-sync

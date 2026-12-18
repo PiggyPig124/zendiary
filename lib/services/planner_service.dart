@@ -25,7 +25,9 @@ class TodoPlanningSuggestion {
 /// sharing the exact same execution block. The first task keeps the user's
 /// explicit time; following tasks get a small editable offset. This is only a
 /// capture-time default—the student can still move each task independently.
-DateTime? staggerCapturedTodoSchedule(DateTime? anchor, int index, {
+DateTime? staggerCapturedTodoSchedule(
+  DateTime? anchor,
+  int index, {
   int spacingMinutes = 30,
 }) {
   if (anchor == null || index <= 0) return anchor;
@@ -50,14 +52,17 @@ int todoPlanningMinutes(TodoTask todo, {int fallback = 30}) {
 String? todoScheduleDeadlineWarning(TodoTask todo) {
   final scheduledAt = todo.scheduledAt;
   final deadline = todo.deadline;
-  if (todo.isCompleted || todo.isArchived || scheduledAt == null || deadline == null) {
+  if (todo.isCompleted ||
+      todo.isArchived ||
+      scheduledAt == null ||
+      deadline == null) {
     return null;
   }
   final plannedEnd = scheduledAt.add(
     Duration(minutes: todoPlanningMinutes(todo)),
   );
   if (!plannedEnd.isAfter(deadline)) return null;
-  return scheduledAt.isAfter(deadline) ? '计划晚于截止' : '预计完成会晚于截止';
+  return scheduledAt.isAfter(deadline) ? '计划晚于截止' : '计划时段超过截止';
 }
 
 /// A compact workload summary for the execution page. Only time that has
@@ -538,11 +543,7 @@ bool isTodoScheduleSlotAvailable(
     // execution block used for the task being placed so auto-arranging a
     // second task does not stack it on top of an existing plan.
     final otherEnd = otherStart.add(
-      Duration(
-        minutes: (other.estimatedMinutes ?? 30)
-            .clamp(5, 480)
-            .toInt(),
-      ),
+      Duration(minutes: (other.estimatedMinutes ?? 30).clamp(5, 480).toInt()),
     );
     if (slot.isBefore(otherEnd) && otherStart.isBefore(end)) return false;
   }

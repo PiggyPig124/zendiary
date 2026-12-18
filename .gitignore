@@ -76,3 +76,6 @@ app.*.map.json
 *.hive.lock
 zendiary_backups/
 /exports/
+/backups/
+/installed/
+.zendiary_bridge.json

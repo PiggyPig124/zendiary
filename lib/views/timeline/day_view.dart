@@ -13,6 +13,7 @@ import '../../providers/reminder_rule_provider.dart';
 import '../../services/planner_service.dart';
 import '../../services/recurrence_service.dart';
 import '../../services/today_list_service.dart';
+import '../../services/event_overlap_service.dart';
 import 'timeline_data.dart';
 import 'timeline_shared.dart';
 
@@ -33,7 +34,7 @@ class DayView extends ConsumerWidget {
     final events = ref.watch(timelineEntriesProvider);
     final todos = ref.watch(todoListProvider);
     final rules = ref.watch(reminderRuleProvider);
-    final now = DateTime.now();
+    final now = ref.watch(currentTimeProvider);
     final baseSummary = buildTimelineDaySummary(
       day: day,
       events: events,
@@ -46,16 +47,21 @@ class DayView extends ConsumerWidget {
       floatingTodoPolicy: TimelineFloatingTodoPolicy.exclude,
       rules: rules,
     );
+    final timelineSummary = mergeTimelineCrossDayEvents(
+      baseSummary,
+      events: events,
+      rules: rules,
+    );
     final summary = isSameDay(day, now)
         ? _mergeTodayActionables(
-            baseSummary,
+            timelineSummary,
             TodayListService.build(
               todos: todos,
               rules: rules,
               now: now,
             ).actionable,
           )
-        : baseSummary;
+        : timelineSummary;
 
     if (summary.totalCount == 0 && summary.completedCount == 0) {
       return _EmptyDay(day: day);
@@ -74,15 +80,16 @@ class DayView extends ConsumerWidget {
         DayTimelineSection(
           day: day,
           events: summary.events,
+          now: now,
           onEdit: (entry) => _showEditDialog(context, ref, entry),
           onReschedule: onReschedule,
           onItemTap: onItemTap,
         ),
         const SizedBox(height: ZenTheme.sectionGap),
         _TodoSection(
+          day: day,
           deadlineTodos: summary.deadlineTodos,
           actionTodos: summary.actionTodos,
-          completedTodos: summary.completedTodos,
           onItemTap: onItemTap,
         ),
       ],
@@ -249,73 +256,53 @@ class _DaySummaryHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(ZenTheme.spaceXl),
-      decoration: BoxDecoration(
-        color: ZenTheme.backgroundPale,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: ZenTheme.borderSage),
-        boxShadow: [ZenTheme.shadowSubtle()],
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final title = Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                DateFormat('M月d日 EEEE', 'zh_CN').format(summary.day),
-                style: ZenTheme.dateDisplay,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final title = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              DateFormat('M月d日 EEEE', 'zh_CN').format(summary.day),
+              style: ZenTheme.dateDisplay,
+            ),
+            const SizedBox(height: ZenTheme.spaceXs),
+            Text('${summary.totalCount} 项安排', style: ZenTheme.labelMedium),
+          ],
+        );
+        final chips = Wrap(
+          spacing: ZenTheme.spaceSm,
+          runSpacing: ZenTheme.spaceSm,
+          alignment: WrapAlignment.end,
+          children: [
+            _CountChip(label: '${summary.eventCount} 个固定事件'),
+            _CountChip(label: '${summary.deadlineCount} 个截止'),
+            _CountChip(label: '${summary.todoCount} 个可做'),
+            if (summary.completedCount > 0)
+              _CountChip(
+                label: '${summary.completedCount} 个已完成',
+                textColor: ZenTheme.textMuted,
               ),
-              const SizedBox(height: ZenTheme.spaceXs),
-              Text('先看固定时间，再处理截止和可推进事项', style: ZenTheme.labelMedium),
-            ],
-          );
-          final chips = Wrap(
-            spacing: ZenTheme.spaceSm,
-            runSpacing: ZenTheme.spaceSm,
-            alignment: WrapAlignment.end,
-            children: [
-              _CountChip(label: '${summary.eventCount} 个固定事件'),
-              _CountChip(label: '${summary.deadlineCount} 个截止'),
-              _CountChip(label: '${summary.todoCount} 个可做'),
-              if (summary.completedCount > 0)
-                _CountChip(
-                  label: '${summary.completedCount} 个已完成',
-                  color: ZenTheme.surfaceWarm,
-                  textColor: ZenTheme.textMuted,
+          ],
+        );
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: ZenTheme.spaceXs),
+          child: constraints.maxWidth < 760
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [title, const SizedBox(height: 8), chips],
+                )
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: title),
+                    const SizedBox(width: ZenTheme.spaceLg),
+                    Flexible(
+                      child: Align(alignment: Alignment.topRight, child: chips),
+                    ),
+                  ],
                 ),
-            ],
-          );
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 2,
-                height: constraints.maxWidth < 760 ? 58 : 44,
-                decoration: BoxDecoration(
-                  color: ZenTheme.accentMatcha,
-                  borderRadius: BorderRadius.circular(1),
-                ),
-              ),
-              const SizedBox(width: ZenTheme.spaceLg),
-              Expanded(
-                child: constraints.maxWidth < 760
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [title, const SizedBox(height: 10), chips],
-                      )
-                    : Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(child: title),
-                          chips,
-                        ],
-                      ),
-              ),
-            ],
-          );
-        },
-      ),
+        );
+      },
     );
   }
 }
@@ -325,13 +312,16 @@ class _DaySummaryHeader extends StatelessWidget {
 class DayTimelineSection extends StatelessWidget {
   final DateTime day;
   final List<DiaryEntry> events;
+  final DateTime? now;
   final ValueChanged<DiaryEntry> onEdit;
   final void Function(DiaryEntry entry, DateTime startAt)? onReschedule;
   final ValueChanged<UnifiedItem>? onItemTap;
 
   const DayTimelineSection({
+    super.key,
     required this.day,
     required this.events,
+    this.now,
     required this.onEdit,
     this.onReschedule,
     this.onItemTap,
@@ -340,11 +330,11 @@ class DayTimelineSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _SectionCard(
-      title: '固定时间',
-      accentColor: ZenTheme.accentMatcha,
+      title: '时间线',
       child: _FixedTimeRail(
         day: day,
         events: events,
+        now: now,
         onEdit: onEdit,
         onReschedule: onReschedule,
         onItemTap: onItemTap,
@@ -417,17 +407,9 @@ class TimelineRailLayout {
 }
 
 class _FixedTimeRail extends StatelessWidget {
-  // Keep the rail compact enough to fit when reused inside Today's narrower
-  // content column. The event card still gets at least ~100 px on a 390 px
-  // phone with the desktop navigation rail visible.
-  static const double railLeft = 40;
-  static const double eventLeft = 68;
-  static const double topInset = 22;
-  static const double bottomInset = 22;
-  static const double endpointSize = 10;
-
   final DateTime day;
   final List<DiaryEntry> events;
+  final DateTime? now;
   final ValueChanged<DiaryEntry> onEdit;
   final void Function(DiaryEntry entry, DateTime startAt)? onReschedule;
   final ValueChanged<UnifiedItem>? onItemTap;
@@ -435,6 +417,7 @@ class _FixedTimeRail extends StatelessWidget {
   const _FixedTimeRail({
     required this.day,
     required this.events,
+    this.now,
     required this.onEdit,
     this.onReschedule,
     this.onItemTap,
@@ -442,201 +425,307 @@ class _FixedTimeRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final layout = TimelineRailLayout.compute(
-      events.map((entry) => entry.sortTime).toList(),
-    );
-    final now = DateTime.now();
-    final showNow = isSameDay(day, now);
-    final stackHeight = topInset + layout.height + bottomInset;
+    final sortedEvents = [...events]
+      ..sort((left, right) => left.sortTime.compareTo(right.sortTime));
+    if (sortedEvents.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: _EmptyLine(text: '这一天没有固定时间事件'),
+      );
+    }
 
-    Widget rail = SizedBox(
-      height: stackHeight,
+    final currentTime = now ?? DateTime.now();
+    final showNow = isSameDay(day, currentTime);
+    final groups = groupOverlappingEvents(sortedEvents);
+    return _AlignedEventLanes(
+      day: day,
+      entries: sortedEvents,
+      now: showNow ? currentTime : null,
+      overlapGroups: [
+        for (final group in groups)
+          if (group.length > 1) group,
+      ],
+      onEdit: onEdit,
+      onReschedule: onReschedule,
+      onItemTap: onItemTap,
+    );
+  }
+}
+
+/// Shared vertical coordinates stay fixed when lanes scroll sideways.
+class _AlignedEventLanes extends StatefulWidget {
+  final DateTime day;
+  final List<DiaryEntry> entries;
+  final DateTime? now;
+  final List<List<DiaryEntry>> overlapGroups;
+  final ValueChanged<DiaryEntry> onEdit;
+  final void Function(DiaryEntry entry, DateTime startAt)? onReschedule;
+  final ValueChanged<UnifiedItem>? onItemTap;
+  const _AlignedEventLanes({
+    required this.day,
+    required this.entries,
+    this.now,
+    this.overlapGroups = const [],
+    required this.onEdit,
+    this.onReschedule,
+    this.onItemTap,
+  });
+  @override
+  State<_AlignedEventLanes> createState() => _AlignedEventLanesState();
+}
+
+class _AlignedEventLanesState extends State<_AlignedEventLanes> {
+  final _scroll = ScrollController();
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final layout = buildEventLaneLayout(
+      widget.entries,
+      // Keep a short entry easy to scan while reserving enough room for the
+      // time range, title, location and a larger text scale. The interval
+      // marker below follows the real duration; cards stay compact instead of
+      // becoming large duration backgrounds.
+      // The interval marker is also the shared vertical budget for the card.
+      // At a narrow width the time range, title and location wrap at the same
+      // time, so a font-only estimate can clip the last line. Keep the card
+      // compact while reserving a little extra room for that real wrapping.
+      minEventHeight: MediaQuery.textScalerOf(context).scale(150) + 20,
+    );
+    const gutter = 64.0;
+    const gap = 16.0;
+    const topInset = 28.0;
+    final nowLabelGap = MediaQuery.textScalerOf(context).scale(12) * 1.25;
+    final bottomInset = (MediaQuery.textScalerOf(context).scale(1) * 30)
+        .clamp(30.0, 48.0)
+        .toDouble();
+    final nowTop = widget.now == null
+        ? null
+        : layout
+              .topForTime(widget.now!)
+              .clamp(-topInset + 1, double.infinity)
+              .toDouble();
+    final contentHeight = nowTop == null || nowTop <= layout.totalHeight
+        ? layout.totalHeight
+        : nowTop + 12;
+    final height = contentHeight + topInset + bottomInset;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = (constraints.maxWidth - gutter)
+            .clamp(1.0, double.infinity)
+            .toDouble();
+        final laneWidth =
+            ((available - gap * (layout.laneCount - 1)) / layout.laneCount)
+                .clamp(layout.laneCount == 1 ? 1.0 : 280.0, 400.0)
+                .toDouble();
+        final width =
+            laneWidth * layout.laneCount + gap * (layout.laneCount - 1);
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: gutter,
+              height: height,
+              child: Stack(
+                children: [
+                  for (final tick in layout.ticks)
+                    if (nowTop == null ||
+                        (tick.top - nowTop).abs() >= nowLabelGap)
+                      Positioned(
+                        top: tick.top + topInset - 8,
+                        left: 0,
+                        right: 10,
+                        child: Text(
+                          _timelineRailPointLabel(tick.time, widget.day),
+                          textAlign: TextAlign.right,
+                          style: ZenTheme.labelSmall.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  if (nowTop != null)
+                    Positioned(
+                      top: (nowTop + topInset - 8)
+                          .clamp(0.0, double.infinity)
+                          .toDouble(),
+                      left: 0,
+                      right: 10,
+                      child: Text(
+                        DateFormat('HH:mm').format(widget.now!),
+                        textAlign: TextAlign.right,
+                        style: ZenTheme.textStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: ZenTheme.statusToday,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Scrollbar(
+                controller: _scroll,
+                thumbVisibility: width > available,
+                child: SingleChildScrollView(
+                  controller: _scroll,
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: SizedBox(
+                    width: width,
+                    height: height,
+                    child: Stack(
+                      children: [
+                        if (nowTop != null)
+                          Positioned(
+                            top: nowTop + topInset - 0.5,
+                            left: 0,
+                            right: 0,
+                            child: IgnorePointer(child: _TimelineNowLine()),
+                          ),
+                        for (final placement in layout.entries)
+                          Positioned(
+                            top: placement.top + topInset,
+                            left: placement.lane * (laneWidth + gap) + 6,
+                            width: (laneWidth - 6)
+                                .clamp(1.0, double.infinity)
+                                .toDouble(),
+                            child: Stack(
+                              key: ValueKey(
+                                'aligned-event-${placement.entry.id}',
+                              ),
+                              children: [
+                                _TimelineIntervalMarker(
+                                  height: placement.height,
+                                  hasEnd: placement.entry.endTime != null,
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 10),
+                                  child: Align(
+                                    alignment: Alignment.topCenter,
+                                    child: _TimelineEventRow(
+                                      key: ValueKey(
+                                        'compact-event-${placement.entry.id}',
+                                      ),
+                                      day: widget.day,
+                                      entry: placement.entry,
+                                      showTime: true,
+                                      onEdit: () =>
+                                          widget.onEdit(placement.entry),
+                                      onReschedule: widget.onReschedule,
+                                      onTap: widget.onItemTap == null
+                                          ? null
+                                          : () => widget.onItemTap!(
+                                              unifiedEventItem(placement.entry),
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        for (final group in widget.overlapGroups)
+                          Positioned(
+                            top:
+                                (layout.topForTime(group.first.sortTime) +
+                                        topInset -
+                                        22)
+                                    .clamp(0.0, double.infinity)
+                                    .toDouble(),
+                            left: 6,
+                            child: IgnorePointer(
+                              child: _OverlapGroupLabel(count: group.length),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _OverlapGroupLabel extends StatelessWidget {
+  final int count;
+
+  const _OverlapGroupLabel({required this.count});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text('同时段 · $count 项', style: ZenTheme.labelMedium),
+    );
+  }
+}
+
+/// A compact duration guide for an overlapped event. A punctual event gets a
+/// start cap only, so the marker never suggests an end time that was not
+/// stored with the event.
+class _TimelineIntervalMarker extends StatelessWidget {
+  final double height;
+  final bool hasEnd;
+
+  const _TimelineIntervalMarker({required this.height, required this.hasEnd});
+
+  @override
+  Widget build(BuildContext context) {
+    final markerHeight = height.clamp(2.0, double.infinity).toDouble();
+    final color = ZenTheme.accentMatcha.withValues(alpha: 0.62);
+    if (!hasEnd) {
+      return SizedBox(
+        height: markerHeight,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: Container(
+            width: 10,
+            height: 3,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(1.5),
+            ),
+          ),
+        ),
+      );
+    }
+    return SizedBox(
+      height: markerHeight,
       child: Stack(
-        clipBehavior: Clip.none,
         children: [
           Positioned(
-            left: railLeft,
-            top: topInset,
-            height: layout.height,
-            child: Container(
-              width: 2,
+            left: 0,
+            top: 2,
+            bottom: 2,
+            width: 2,
+            child: DecoratedBox(
               decoration: BoxDecoration(
-                color: ZenTheme.oatmeal,
+                color: color,
                 borderRadius: BorderRadius.circular(1),
               ),
             ),
           ),
-          _Endpoint(
-            top: topInset,
-            railLeft: railLeft,
-            size: endpointSize,
-            label: '0:00',
-          ),
-          _Endpoint(
-            top: topInset + layout.height,
-            railLeft: railLeft,
-            size: endpointSize,
-            label: '24:00',
-          ),
-          if (showNow)
-            _NowLine(
-              top: topInset + layout.anchorTop(now),
-              railLeft: railLeft,
-              label: DateFormat('HH:mm').format(now),
-            ),
-          if (events.isEmpty)
-            Positioned(
-              left: eventLeft,
-              top: topInset + 32,
-              right: 0,
-              child: const _EmptyLine(text: '这一天没有固定时间事件'),
-            ),
-          for (final entry in events)
-            _EventConnector(
-              anchorTop: topInset + layout.anchorTop(entry.sortTime),
-              contentTop: topInset + layout.contentTop(entry.sortTime),
-              railLeft: railLeft,
-              eventLeft: eventLeft,
-            ),
-          for (final entry in events)
-            Positioned(
-              left: eventLeft,
-              right: 0,
-              top: topInset + layout.contentTop(entry.sortTime),
-              child: _TimelineEventRow(
-                entry: entry,
-                onEdit: () => onEdit(entry),
-                onReschedule: onReschedule,
-                onTap: onItemTap == null
-                    ? null
-                    : () => onItemTap!(unifiedEventItem(entry)),
-              ),
-            ),
-        ],
-      ),
-    );
-    if (onReschedule == null) return rail;
-    return DragTarget<DiaryEntry>(
-      onAcceptWithDetails: (details) {
-        final box = context.findRenderObject() as RenderBox?;
-        if (box == null) return;
-        final localY = (details.offset.dy - box.localToGlobal(Offset.zero).dy)
-            .clamp(topInset, topInset + layout.height);
-        final minutes = (localY - topInset) / layout.height * 1440;
-        final snapped = snapToQuarterHour(
-          DateTime(
-            day.year,
-            day.month,
-            day.day,
-          ).add(Duration(minutes: minutes.round())),
-        );
-        onReschedule!(details.data, snapped);
-      },
-      builder: (context, candidate, rejected) => rail,
-    );
-  }
-}
-
-class _Endpoint extends StatelessWidget {
-  final double top;
-  final double railLeft;
-  final double size;
-  final String label;
-
-  const _Endpoint({
-    required this.top,
-    required this.railLeft,
-    required this.size,
-    required this.label,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Positioned(
-      top: top - size / 2,
-      left: 0,
-      right: 0,
-      child: Row(
-        children: [
-          SizedBox(
-            width: railLeft - 10,
-            child: Text(
-              label,
-              textAlign: TextAlign.right,
-              style: ZenTheme.textStyle(
-                fontSize: 11,
-                color: ZenTheme.textCompleted,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Container(
-            width: size,
-            height: size,
-            decoration: const BoxDecoration(
-              shape: BoxShape.circle,
-              color: ZenTheme.accentMatcha,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _NowLine extends StatelessWidget {
-  final double top;
-  final double railLeft;
-  final String label;
-
-  const _NowLine({
-    required this.top,
-    required this.railLeft,
-    required this.label,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Positioned(
-      left: 0,
-      right: 0,
-      top: top - 9,
-      child: Row(
-        children: [
-          SizedBox(
-            width: railLeft - 4,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerRight,
-              child: Text(
-                label,
-                maxLines: 1,
-                softWrap: false,
-                textAlign: TextAlign.right,
-                style: ZenTheme.textStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: ZenTheme.statusToday,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 4),
-          Container(
+          Positioned(
+            left: 0,
+            top: 0,
             width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: ZenTheme.statusToday,
-              border: Border.all(color: ZenTheme.backgroundCard, width: 2),
-            ),
+            height: 3,
+            child: ColoredBox(color: color),
           ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Container(
-              height: 1.5,
-              color: ZenTheme.statusToday.withValues(alpha: 0.55),
-            ),
+          Positioned(
+            left: 0,
+            bottom: 0,
+            width: 10,
+            height: 3,
+            child: ColoredBox(color: color),
           ),
         ],
       ),
@@ -644,79 +733,108 @@ class _NowLine extends StatelessWidget {
   }
 }
 
-class _EventConnector extends StatelessWidget {
-  final double anchorTop;
-  final double contentTop;
-  final double railLeft;
-  final double eventLeft;
-
-  const _EventConnector({
-    required this.anchorTop,
-    required this.contentTop,
-    required this.railLeft,
-    required this.eventLeft,
-  });
+class _TimelineNowLine extends StatelessWidget {
+  const _TimelineNowLine();
 
   @override
   Widget build(BuildContext context) {
-    final rowCenter = contentTop + TimelineRailLayout.eventHeight / 2;
-    final startX = railLeft + 5;
-    final endX = eventLeft - 8;
-
-    return Positioned.fill(
-      child: IgnorePointer(
-        child: CustomPaint(
-          painter: _EventConnectorPainter(
-            start: Offset(startX, anchorTop),
-            end: Offset(endX, rowCenter),
+    return Row(
+      children: [
+        Container(
+          width: 8,
+          height: 8,
+          decoration: const BoxDecoration(
+            color: ZenTheme.statusToday,
+            shape: BoxShape.circle,
           ),
         ),
-      ),
+        const SizedBox(width: 4),
+        Expanded(
+          child: Container(
+            height: 1,
+            color: ZenTheme.statusToday.withValues(alpha: 0.55),
+          ),
+        ),
+      ],
     );
-  }
-}
-
-class _EventConnectorPainter extends CustomPainter {
-  final Offset start;
-  final Offset end;
-
-  const _EventConnectorPainter({required this.start, required this.end});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = ZenTheme.borderSubtle
-      ..strokeWidth = 1
-      ..style = PaintingStyle.stroke;
-
-    final path = Path()
-      ..moveTo(start.dx, start.dy)
-      ..lineTo((start.dx + end.dx) / 2, start.dy)
-      ..lineTo((start.dx + end.dx) / 2, end.dy)
-      ..lineTo(end.dx, end.dy);
-    canvas.drawPath(path, paint);
-
-    final dotPaint = Paint()
-      ..color = ZenTheme.accentMatcha
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(start, 4, dotPaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _EventConnectorPainter oldDelegate) {
-    return oldDelegate.start != start || oldDelegate.end != end;
   }
 }
 
 // ── 时间线事件行 ──
 
-class _TimelineEventRow extends ConsumerStatefulWidget {
+class _TimelineEventTimeLabel extends StatelessWidget {
+  final DateTime day;
   final DiaryEntry entry;
+
+  const _TimelineEventTimeLabel({required this.day, required this.entry});
+
+  @override
+  Widget build(BuildContext context) {
+    final duration = _timelineDurationLabel(entry.durationMinutes);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 2,
+        children: [
+          Text(
+            timelineIntervalLabel(entry.sortTime, entry.endTime, day: day),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: ZenTheme.labelSmall.copyWith(
+              color: ZenTheme.interactiveBrown,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          if (duration != null)
+            Text(
+              duration,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: ZenTheme.labelSmall.copyWith(
+                color: ZenTheme.textMuted,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+String? _timelineDurationLabel(int? minutes) {
+  if (minutes == null || minutes <= 0) return null;
+  final hours = minutes ~/ 60;
+  final remainder = minutes % 60;
+  if (hours == 0) return '持续 $minutes分钟';
+  if (remainder == 0) return '持续 $hours小时';
+  return '持续 $hours小时$remainder分钟';
+}
+
+String _timelinePointLabel(DateTime time, DateTime day) {
+  return timelineIntervalLabel(time, null, day: day).split(' · ').first;
+}
+
+String _timelineRailPointLabel(DateTime time, DateTime day) {
+  final label = _timelinePointLabel(time, day);
+  final separator = label.indexOf(' ');
+  return separator < 0
+      ? label
+      : '${label.substring(0, separator)}\n${label.substring(separator + 1)}';
+}
+
+class _TimelineEventRow extends ConsumerStatefulWidget {
+  final DateTime day;
+  final DiaryEntry entry;
+  final bool showTime;
   final VoidCallback onEdit;
   final void Function(DiaryEntry entry, DateTime startAt)? onReschedule;
   final VoidCallback? onTap;
 
   const _TimelineEventRow({
+    super.key,
+    required this.day,
+    this.showTime = true,
     required this.entry,
     required this.onEdit,
     this.onReschedule,
@@ -729,10 +847,17 @@ class _TimelineEventRow extends ConsumerStatefulWidget {
 
 class _TimelineEventRowState extends ConsumerState<_TimelineEventRow> {
   bool _isHovered = false;
+  bool _isFocused = false;
 
   @override
   Widget build(BuildContext context) {
     final completed = widget.entry.isCompleted;
+    final cardColor = completed
+        ? Color.alphaBlend(
+            ZenTheme.backgroundWarm.withValues(alpha: 0.45),
+            ZenTheme.backgroundCard,
+          )
+        : ZenTheme.backgroundCard;
 
     // 判断是否为重复事件的投影实例（非锚点日）
     bool isProjectedInstance() {
@@ -766,39 +891,54 @@ class _TimelineEventRowState extends ConsumerState<_TimelineEventRow> {
         color: ZenTheme.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
+          focusColor: ZenTheme.accentMatcha.withValues(alpha: 0.08),
           hoverColor: ZenTheme.backgroundMuted,
+          onFocusChange: (focused) => setState(() => _isFocused = focused),
           onTap: widget.onTap,
           onDoubleTap: widget.onEdit,
           child: Container(
             constraints: const BoxConstraints(minHeight: 34),
             padding: const EdgeInsets.fromLTRB(4, 3, 4, 3),
             decoration: BoxDecoration(
-              color: completed
-                  ? ZenTheme.backgroundWarm.withValues(alpha: 0.55)
-                  : ZenTheme.backgroundCard.withValues(alpha: 0.92),
+              color: cardColor,
               borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
-              border: Border.all(color: ZenTheme.borderSubtle),
+              border: Border.all(
+                color: _isFocused
+                    ? ZenTheme.accentMatcha
+                    : ZenTheme.borderSubtle,
+                width: _isFocused ? 1.5 : 1,
+              ),
             ),
             child: Row(
               children: [
-                Checkbox(
-                  value: completed,
-                  onChanged: (value) => _toggleCompleted(value ?? false),
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  activeColor: ZenTheme.accentMatcha,
-                  checkColor: ZenTheme.contentOnAccent,
-                  visualDensity: VisualDensity.compact,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(ZenTheme.radiusXs),
+                SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: Center(
+                    child: Checkbox(
+                      value: completed,
+                      onChanged: (value) => _toggleCompleted(value ?? false),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      activeColor: ZenTheme.accentMatcha,
+                      checkColor: ZenTheme.contentOnAccent,
+                      visualDensity: VisualDensity.compact,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(ZenTheme.radiusXs),
+                      ),
+                    ),
                   ),
                 ),
-                _timeNode(completed),
                 const SizedBox(width: ZenTheme.spaceSm),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (widget.showTime)
+                        _TimelineEventTimeLabel(
+                          day: widget.day,
+                          entry: widget.entry,
+                        ),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -814,41 +954,48 @@ class _TimelineEventRowState extends ConsumerState<_TimelineEventRow> {
                             const SizedBox(width: 4),
                           ],
                           Expanded(
-                            child: Text(
-                              '${DateFormat('HH:mm').format(widget.entry.sortTime)}'
-                              '${widget.entry.endTime == null ? '' : '–${DateFormat('HH:mm').format(widget.entry.endTime!)}'}'
-                              '${widget.entry.location?.trim().isNotEmpty == true ? ' · ${widget.entry.location!.trim()}' : ''}',
+                            child: Text.rich(
+                              timelineTitleSpan(
+                                eventDisplayTitle(widget.entry),
+                                ZenTheme.textStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: completed
+                                      ? ZenTheme.textCompleted
+                                      : ZenTheme.textHeading,
+                                  decoration: completed
+                                      ? TextDecoration.lineThrough
+                                      : null,
+                                ),
+                              ),
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: ZenTheme.textStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: completed
-                                    ? ZenTheme.textCompleted
-                                    : ZenTheme.accentMatcha,
-                              ),
                             ),
                           ),
                         ],
                       ),
-                      Text(
-                        compactItemTitle(
-                          widget.entry.content.trim().isNotEmpty
-                              ? widget.entry.content
-                              : widget.entry.aiSummary ?? '',
+                      if (widget.entry.location?.trim().isNotEmpty == true)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.place_outlined,
+                                size: 12,
+                                color: ZenTheme.textMuted,
+                              ),
+                              const SizedBox(width: 3),
+                              Expanded(
+                                child: Text(
+                                  widget.entry.location!.trim(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ZenTheme.labelSmall,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: ZenTheme.textStyle(
-                          fontSize: 14,
-                          color: completed
-                              ? ZenTheme.textCompleted
-                              : ZenTheme.textBody,
-                          decoration: completed
-                              ? TextDecoration.lineThrough
-                              : null,
-                        ),
-                      ),
                     ],
                   ),
                 ),
@@ -889,35 +1036,6 @@ class _TimelineEventRowState extends ConsumerState<_TimelineEventRow> {
       ),
       childWhenDragging: Opacity(opacity: 0.35, child: content),
       child: content,
-    );
-  }
-
-  Widget _timeNode(bool completed) {
-    return Container(
-      width: 12,
-      height: 12,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: completed
-              ? ZenTheme.textCompleted
-              : ZenTheme.accentMatcha.withValues(alpha: 0.45),
-          width: 1.5,
-        ),
-        color: completed
-            ? ZenTheme.textCompleted.withValues(alpha: 0.12)
-            : ZenTheme.accentMatcha.withValues(alpha: 0.08),
-      ),
-      child: Center(
-        child: Container(
-          width: 5,
-          height: 5,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: completed ? ZenTheme.textCompleted : ZenTheme.accentMatcha,
-          ),
-        ),
-      ),
     );
   }
 
@@ -1152,43 +1270,70 @@ class _TimelineEventRowState extends ConsumerState<_TimelineEventRow> {
 
 // ── 待办 section ──
 
-class _TodoSection extends StatelessWidget {
+class _TodoSection extends StatefulWidget {
+  final DateTime day;
   final List<TodoTask> deadlineTodos;
   final List<TodoTask> actionTodos;
-  final List<TodoTask> completedTodos;
   final ValueChanged<UnifiedItem>? onItemTap;
 
   const _TodoSection({
+    required this.day,
     required this.deadlineTodos,
     required this.actionTodos,
-    required this.completedTodos,
     this.onItemTap,
   });
 
   @override
+  State<_TodoSection> createState() => _TodoSectionState();
+}
+
+class _TodoSectionState extends State<_TodoSection> {
+  bool _showCompleted = false;
+
+  @override
   Widget build(BuildContext context) {
-    // 已完成待办已包含在 deadlineTodos / actionTodos 中，直接合并即可
-    final todos = [...deadlineTodos, ...actionTodos];
-    final totalCount = todos.length;
-    final deadlineIds = deadlineTodos.map((t) => t.id).toSet();
+    // 已完成待办已经在两个列表中，按状态分组时不要重复添加。
+    final todos = [...widget.deadlineTodos, ...widget.actionTodos];
+    final activeTodos = todos.where((todo) => !todo.isCompleted).toList();
+    final completedTodos = todos.where((todo) => todo.isCompleted).toList();
+    final deadlineIds = widget.deadlineTodos.map((t) => t.id).toSet();
+
+    Widget row(TodoTask todo) => _TodoRow(
+      key: ValueKey('todo_${todo.id}'),
+      day: widget.day,
+      todo: todo,
+      isDeadline: deadlineIds.contains(todo.id),
+      onTap: widget.onItemTap == null
+          ? null
+          : () => widget.onItemTap!(unifiedTodoItem(todo, DateTime.now())),
+    );
 
     return _SectionCard(
       title: '截止与待办',
-      accentColor: ZenTheme.statusToday,
-      child: totalCount == 0
+      child: todos.isEmpty
           ? const _EmptyLine(text: '这一天没有需要推进的待办')
           : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final todo in todos)
-                  _TodoRow(
-                    key: ValueKey('todo_${todo.id}'),
-                    todo: todo,
-                    isDeadline: deadlineIds.contains(todo.id),
-                    onTap: onItemTap == null
-                        ? null
-                        : () =>
-                              onItemTap!(unifiedTodoItem(todo, DateTime.now())),
+                if (activeTodos.isEmpty)
+                  const _EmptyLine(text: '待处理事项已完成')
+                else
+                  for (final todo in activeTodos) row(todo),
+                if (completedTodos.isNotEmpty) ...[
+                  if (activeTodos.isNotEmpty)
+                    const SizedBox(height: ZenTheme.spaceSm),
+                  TextButton.icon(
+                    onPressed: () =>
+                        setState(() => _showCompleted = !_showCompleted),
+                    icon: Icon(
+                      _showCompleted ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                    ),
+                    label: Text('已完成 ${completedTodos.length} 项'),
                   ),
+                  if (_showCompleted)
+                    for (final todo in completedTodos) row(todo),
+                ],
               ],
             ),
     );
@@ -1201,12 +1346,14 @@ class _TodoSection extends StatelessWidget {
 // _dependent.isempty 断言
 
 class _TodoRow extends ConsumerStatefulWidget {
+  final DateTime day;
   final TodoTask todo;
   final bool isDeadline;
   final VoidCallback? onTap;
 
   const _TodoRow({
     super.key,
+    required this.day,
     required this.todo,
     required this.isDeadline,
     this.onTap,
@@ -1218,6 +1365,7 @@ class _TodoRow extends ConsumerStatefulWidget {
 
 class _TodoRowState extends ConsumerState<_TodoRow> {
   bool _isHovered = false;
+  bool _isFocused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1230,7 +1378,9 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
         color: ZenTheme.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
+          focusColor: ZenTheme.accentMatcha.withValues(alpha: 0.08),
           hoverColor: ZenTheme.backgroundMuted,
+          onFocusChange: (focused) => setState(() => _isFocused = focused),
           onTap: widget.onTap,
           onDoubleTap: completed ? null : () => _showEditDialog(context),
           child: Container(
@@ -1238,22 +1388,27 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
             padding: const EdgeInsets.fromLTRB(4, 3, 4, 3),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
+              border: _isFocused
+                  ? Border.all(color: ZenTheme.accentMatcha, width: 1.5)
+                  : null,
             ),
             child: Row(
               children: [
                 SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: Checkbox(
-                    value: completed,
-                    onChanged: (_) => ref
-                        .read(todoListProvider.notifier)
-                        .toggleTodo(widget.todo.id),
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    activeColor: ZenTheme.accentMatcha,
-                    checkColor: ZenTheme.contentOnAccent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(ZenTheme.radiusXs),
+                  width: 40,
+                  height: 40,
+                  child: Center(
+                    child: Checkbox(
+                      value: completed,
+                      onChanged: (_) => ref
+                          .read(todoListProvider.notifier)
+                          .toggleTodo(widget.todo.id),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      activeColor: ZenTheme.accentMatcha,
+                      checkColor: ZenTheme.contentOnAccent,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(ZenTheme.radiusXs),
+                      ),
                     ),
                   ),
                 ),
@@ -1282,6 +1437,7 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
                       ),
                       if (!completed &&
                           (widget.isDeadline ||
+                              widget.todo.taskKind == TaskKind.timed ||
                               widget.todo.scheduledAt != null)) ...[
                         const SizedBox(height: 3),
                         Wrap(
@@ -1290,6 +1446,9 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
                           children: [
                             if (widget.todo.scheduledAt != null)
                               _buildScheduleChip(),
+                            if (!widget.isDeadline &&
+                                widget.todo.taskKind == TaskKind.timed)
+                              _buildAvailabilityChip(),
                             if (widget.isDeadline) _buildDeadlineChip(),
                           ],
                         ),
@@ -1342,9 +1501,7 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
       DateTime.now(),
     );
     final deadlineWarning = todoScheduleDeadlineWarning(widget.todo);
-    final scheduleText = widget.todo.estimatedMinutes == null
-        ? '计划 ${DateFormat('HH:mm').format(scheduledAt)}'
-        : '计划 ${DateFormat('HH:mm').format(scheduledAt)}–${DateFormat('HH:mm').format(scheduledAt.add(Duration(minutes: todoPlanningMinutes(widget.todo))))}';
+    final scheduleText = '计划 ${DateFormat('HH:mm').format(scheduledAt)}';
     return _InfoChip(
       label: missed
           ? '错过计划 · 原定 ${DateFormat('M月d日 HH:mm').format(scheduledAt)}'
@@ -1386,9 +1543,28 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
     return const SizedBox.shrink();
   }
 
+  Widget _buildAvailabilityChip() {
+    final opensAt = widget.todo.opensAt;
+    final deadline = widget.todo.deadline;
+    if (opensAt != null && isSameDay(opensAt, widget.day)) {
+      return _InfoChip(
+        label: '${DateFormat('HH:mm').format(opensAt)} 开放',
+        color: ZenTheme.backgroundMuted,
+        textColor: ZenTheme.textMuted,
+      );
+    }
+    if (deadline != null) {
+      return _InfoChip(
+        label: '开放中 · ${DateFormat('M月d日 HH:mm').format(deadline)} 截止',
+        color: ZenTheme.backgroundMuted,
+        textColor: ZenTheme.textMuted,
+      );
+    }
+    return const _InfoChip(label: '开放中');
+  }
+
   int _daysUntil(DateTime deadline) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
+    final today = DateTime(widget.day.year, widget.day.month, widget.day.day);
     final target = DateTime(deadline.year, deadline.month, deadline.day);
     return target.difference(today).inDays;
   }
@@ -1509,13 +1685,8 @@ class _TodoRowState extends ConsumerState<_TodoRow> {
 class _SectionCard extends StatelessWidget {
   final String title;
   final Widget child;
-  final Color accentColor;
 
-  const _SectionCard({
-    required this.title,
-    required this.child,
-    required this.accentColor,
-  });
+  const _SectionCard({required this.title, required this.child});
 
   @override
   Widget build(BuildContext context) {
@@ -1525,25 +1696,11 @@ class _SectionCard extends StatelessWidget {
         color: ZenTheme.backgroundCard,
         borderRadius: BorderRadius.circular(ZenTheme.radiusCard),
         border: Border.all(color: ZenTheme.borderCard),
-        boxShadow: [ZenTheme.shadowCard()],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 2,
-                height: 14,
-                decoration: BoxDecoration(
-                  color: accentColor,
-                  borderRadius: BorderRadius.circular(1),
-                ),
-              ),
-              const SizedBox(width: ZenTheme.spaceSm),
-              Text(title, style: ZenTheme.headingSection),
-            ],
-          ),
+          Row(children: [Text(title, style: ZenTheme.headingSection)]),
           const SizedBox(height: ZenTheme.spaceMd),
           child,
         ],
@@ -1556,26 +1713,16 @@ class _SectionCard extends StatelessWidget {
 
 class _CountChip extends StatelessWidget {
   final String label;
-  final Color color;
   final Color textColor;
 
   const _CountChip({
     required this.label,
-    this.color = ZenTheme.backgroundCard,
     this.textColor = ZenTheme.interactiveBrown,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(ZenTheme.radiusSm),
-        border: Border.all(color: ZenTheme.borderWarm),
-      ),
-      child: Text(label, style: ZenTheme.chipText),
-    );
+    return Text(label, style: ZenTheme.chipText.copyWith(color: textColor));
   }
 }
 

@@ -42,7 +42,7 @@ class TaskAttentionFields extends StatelessWidget {
         const SizedBox(height: 8),
         Text(switch (value.taskKind) {
           TaskKind.ordinary => '不选关注日就从今天保留，直到完成。',
-          TaskKind.timed => '开放后一直保留，越接近截止越靠前。',
+          TaskKind.timed => '开放前一周开始展示，标明开放时间；开放后保留至完成。',
           TaskKind.preparation => '必须选择开始关注日，不需要估算用时。',
         }),
         if (value.taskKind != TaskKind.timed)

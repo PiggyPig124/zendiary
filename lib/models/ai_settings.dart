@@ -89,13 +89,13 @@ class AIPreset {
       name: 'DeepSeek',
       baseUrl: 'https://api.deepseek.com/v1',
       defaultModel: 'deepseek-chat',
-      hint: '适合日记分类和摘要，成本较低。',
+      hint: '沿用你的 DeepSeek 模型配置，支持对话与工具调用。',
     ),
     AIPreset(
       name: '阿里云 Qwen',
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      defaultModel: 'qwen-turbo',
-      hint: '可使用 qwen-turbo / qwen-plus / qwen-max。',
+      defaultModel: 'qwen-max',
+      hint: '选择支持 Function Calling 的模型；也可填写你自己的模型 ID。',
     ),
     AIPreset(
       name: '自定义',
